@@ -2,126 +2,77 @@
 
 #include <memory>
 #include <optional>
-#include <string>
-#include <utility>
 #include <vector>
 #include <windows.h>
 
-#include "format/dds_image.h"
-#include "render/frame.h"
+#include "viewport.h" // [linux-port] shared with the OpenGL backend
 
 namespace openusm::render {
 
-struct Capture {
-    std::uint32_t width = 0, height = 0;
-    std::vector<std::uint8_t> bgra;
-};
+struct VulkanScenery; // [linux-port] defined in vulkan_scenery.inl (namespace scope, as Scenery was)
 
-// NATIVE: a distant district for the card (tools/vulkan_scenery.inl). The first
-// `solid` indices belong to surfaces that throw shadows.
-struct SceneryModel {
-    std::vector<Vertex> vertices;
-    std::vector<std::uint32_t> indices;
-    std::size_t solid = 0;
-    std::vector<const format::DdsImage*> pictures;
-    std::vector<bool> mipmapped;
-};
-
-class VulkanViewport {
+class VulkanViewport : public Viewport {
 public:
-    using TextureKey = std::pair<std::wstring,std::size_t>;
-    struct SceneImage {
-        const format::DdsImage* pixels;
-        std::optional<TextureKey> key; // Stable across scene updates for immutable images.
-        bool mipmapped=false; // Only textures used exclusively by buildings.
-    };
     // Launcher probe. Enumerates display-capable adapters without creating a window.
     static void list_gpus();
-    explicit VulkanViewport(HWND window, bool enhanced=true, bool safe=false);
-    ~VulkanViewport();
-    // U11: the buffers of a scene that is still being composed. Any thread may
-    // fill one; it must be released before the viewport.
-    struct Geometry;
-    std::shared_ptr<Geometry> prepare_geometry(const std::vector<Vertex>& vertices,
-                                               const std::vector<std::uint32_t>& indices,
-                                               std::size_t extra_vertices, std::size_t extra_indices);
-    // Uploads keyed images the next scene will use, up to `budget` bytes per
-    // call (at least one image). True once every one of them is resident.
-    void release_game_scene();
-    bool upload_ahead(const std::vector<SceneImage>& textures, std::size_t budget, std::size_t max_images = 48);
-    std::optional<std::array<unsigned char,16>> nvidia_uuid() const;
     struct AdapterInfo {
         std::uint32_t vendor = 0, device = 0, driver = 0;
         const char* type = "unknown";
         unsigned count = 0;
         bool fallback = false;
     };
+    explicit VulkanViewport(HWND window, bool enhanced = true, bool safe = false);
+    ~VulkanViewport() override;
+    std::shared_ptr<Viewport::Geometry> prepare_geometry(const std::vector<Vertex>& vertices,
+                                                         const std::vector<std::uint32_t>& indices,
+                                                         std::size_t extra_vertices,
+                                                         std::size_t extra_indices) override;
     AdapterInfo adapter_info() const;
-    // `prepared` holds the first vertices and indices of a scene of
-    // `vertex_count` vertices; the rest are the frame's dynamic vertices.
+    std::optional<std::array<unsigned char,16>> nvidia_uuid() const;
+    void release_game_scene();
+    bool upload_ahead(const std::vector<SceneImage>& textures, std::size_t budget, std::size_t max_images = 48) override;
     void set_scene(const std::vector<std::uint32_t>& indices,
                    const std::vector<SceneImage>& textures,
-                   std::shared_ptr<Geometry> prepared = {}, std::size_t vertex_count = 0);
-    // Distant districts. Any thread may prepare one. The render thread uploads
-    // it in stages; only resident meshes may draw. Release them before the viewport.
-    std::shared_ptr<Scenery> prepare_scenery(const SceneryModel& model);
-    void upload_scenery(const std::shared_ptr<Scenery>& item, bool paced);
-    static bool scenery_resident(const Scenery& item);
-    static std::uint32_t scenery_texture(const Scenery& item, std::size_t picture);  // for Draw::diffuse
-    static std::size_t scenery_bytes(const Scenery& item);
-    std::size_t scenery_picture_bytes() const;  // of the textures of all of them
-    void set_graphics(unsigned samples, bool vsync);
-    // The window changed. render() draws at the size it is given; when that is
-    // not the window's, the picture is fitted into it with black bars.
-    void window_changed();
-    unsigned supported_samples() const;
-    unsigned active_samples() const;
-    bool vsync_active() const;
-    bool can_disable_vsync() const;
-    bool stencil() const;  // the passes DecalMark and DecalHole need it
-    // The remastered picture (Frame::enhanced), and whether it can trace rays.
-    bool enhanced_available() const;
-    bool rays_available() const;
-    // HDR10 output: the screen offers it, and whether to use it.
-    bool hdr_available() const;
+                   Viewport::Geometry* prepared = nullptr, std::size_t vertex_count = 0) override;
+    std::shared_ptr<Scenery> prepare_scenery(const SceneryModel& model) override;
+    void upload_scenery(const std::shared_ptr<Scenery>& item, bool paced) override;
+    bool scenery_resident(const Scenery& item) const override;
+    std::uint32_t scenery_texture(const Scenery& item, std::size_t picture) const override;
+    std::size_t scenery_bytes(const Scenery& item) const override;
+    std::size_t scenery_picture_bytes() const override;
+    void set_graphics(unsigned samples, bool vsync) override;
+    void window_changed() override;
+    unsigned supported_samples() const override;
+    unsigned active_samples() const override;
+    bool vsync_active() const override;
+    bool can_disable_vsync() const override;
+    bool stencil() const override;
+    bool enhanced_available() const override;
+    bool rays_available() const override;
+    bool hdr_available() const override;
     bool prepare_surface(std::uint32_t width, std::uint32_t height);
-    void set_hdr(bool on);
-    void set_overlay(const format::DdsImage& image);
-    // Small pictures over the overlay (a tip, a question): painted once, they
-    // appear and leave by their pose alone. `x`, `y`, `w`, `h` in shares of the window.
-    // The first kUnderFade of them go dark with the picture, the rest do not.
-    static constexpr std::size_t kCards = 9, kUnderFade = 6;
-    struct CardPose { float x = 0, y = 0, w = 0, h = 0, alpha = 0, dim = 0; };  // dim: how dark everything behind gets
-    void set_card(std::size_t card, const format::DdsImage& image);
-    void set_card_pose(std::size_t card, const CardPose& pose);
-    // The map's icons and panels, between the overlay and the cards. Pictures
-    // are kept by number; their places, in drawing order, count for the next
-    // frame alone. `x`, `y` (the middle), `w`, `h` in shares of the window.
-    static constexpr std::size_t kStamps = 32;
-    struct Stamp { std::size_t picture = 0; float x = 0, y = 0, w = 0, h = 0, angle = 0, alpha = 1; };
-    void set_stamp(std::size_t picture, const format::DdsImage& image);
-    void place_stamps(std::vector<Stamp> places);
-    // Black over the picture, the overlay and the first cards.
-    void set_fade(float amount);
-    // The black shadow over the whole picture: mode 1 enters from the right,
-    // mode 2 leaves to the left, `amount` of the way.
-    struct Wipe { int mode = 0; float amount = 0, seconds = 0; };
-    void set_wipe(const Wipe& wipe);
-    void invalidate_frozen_world();
-    bool has_frozen_world(std::uint32_t width, std::uint32_t height) const;
-    bool render(std::uint32_t width, std::uint32_t height, const Frame& frame, Capture* capture);
-    // CPU milliseconds spent in the phases of the last render() call.
-    struct Timing {
-        double wait = 0, upload = 0, record = 0, present = 0;
-        std::size_t draws = 0, vertex_bytes = 0;
-    };
-    Timing last_timing() const;
+    void set_hdr(bool on) override;
+    void set_overlay(const format::DdsImage& image) override;
+    void set_card(std::size_t card, const format::DdsImage& image) override;
+    void set_card_pose(std::size_t card, const CardPose& pose) override;
+    void set_stamp(std::size_t picture, const format::DdsImage& image) override;
+    void place_stamps(std::vector<Stamp> places) override;
+    void set_fade(float amount) override;
+    void set_wipe(const Wipe& wipe) override;
+    void invalidate_frozen_world() override;
+    bool has_frozen_world(std::uint32_t width, std::uint32_t height) const override;
+    bool render(std::uint32_t width, std::uint32_t height, const Frame& frame, Capture* capture) override;
+    Timing last_timing() const override;
+
+    // The buffers of a scene that is still being composed (U11). Filling one
+    // is any thread's work; releasing it waits for no frame.
+    struct Geometry;
 
 private:
-    friend struct Scenery;
+    struct State;
+    friend struct VulkanScenery;
     friend struct SceneryTexture;
     friend struct SceneryStaging;
-    struct State;
     std::unique_ptr<State> state_;
 };
 

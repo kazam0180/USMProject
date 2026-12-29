@@ -61,9 +61,15 @@ public:
 
     void start(const std::filesystem::path& root, bool vulkan, Adapter adapter) {
         if (root.empty()) return;
+#ifdef OPENUSM_LINUX_PORT
+        path_ = root / "Diagnostics/USMProject-Performance.jsonl"; // [linux-port]
+        temporary_ = path_;
+        temporary_ += "."+std::to_string(GetCurrentProcessId())+".tmp";
+#else
         path_ = root / L"Diagnostics/USMProject-Performance.jsonl";
         temporary_ = path_;
         temporary_ += L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
+#endif
         vulkan_ = vulkan;
         adapter_ = adapter;
         SYSTEM_INFO cpu{};
@@ -221,7 +227,11 @@ private:
                 out << "}}\n";
             }
             out.close();
+#ifdef OPENUSM_LINUX_PORT
+            if (out) { std::error_code ec_; std::filesystem::rename(temporary_,path_,ec_); if (!ec_) return; } // [linux-port]
+#else
             if (out && MoveFileExW(temporary_.c_str(),path_.c_str(),MOVEFILE_REPLACE_EXISTING)) return;
+#endif
             std::error_code ignored;
             std::filesystem::remove(temporary_,ignored);
         } catch (...) {} // A read-only installation can still play.

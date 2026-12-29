@@ -50,18 +50,35 @@ inline std::filesystem::path home() {
     wchar_t path[32768]{};
     const auto size=GetModuleFileNameW(nullptr,path,32768);
     if (!size || size>=32768) return {};
+#ifdef OPENUSM_LINUX_PORT
+    std::string narrow_path; // [linux-port] filesystem::path spells wchar_t only on Windows
+    for (DWORD i = 0; i < size; ++i) narrow_path.push_back(static_cast<char>(path[i]));
+    auto dir=std::filesystem::path(narrow_path).parent_path();
+    return dir.filename()=="windows" && dir.parent_path().filename()=="build" ?
+        dir.parent_path().parent_path() : dir;
+#else
     auto dir=std::filesystem::path(path).parent_path();
     return dir.filename()==L"windows" && dir.parent_path().filename()==L"build" ?
         dir.parent_path().parent_path() : dir;
+#endif
 }
 inline void begin(bool remaster,bool vulkan,unsigned workers) noexcept {
     try {
         auto root=home();
         if (root.empty()) return;
+#ifdef OPENUSM_LINUX_PORT
+        root/="Diagnostics"; // [linux-port]
+        std::filesystem::create_directories(root);
+        const auto path=root/("USMProject-"+std::to_string(GetCurrentProcessId())+".txt");
+        std::wstring wide_path; // [linux-port] CreateFileW takes the shim's wide strings
+        for (char c : path.string()) wide_path.push_back(static_cast<wchar_t>(c));
+        output=CreateFileW(wide_path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+#else
         root/=L"Diagnostics";
         std::filesystem::create_directories(root);
         const auto path=root/(L"USMProject-"+std::to_wstring(GetCurrentProcessId())+L".txt");
         output=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+#endif
         if (!enabled()) return;
         started=GetTickCount64();
         previous_filter=SetUnhandledExceptionFilter(fault);

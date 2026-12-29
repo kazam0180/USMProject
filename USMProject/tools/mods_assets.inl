@@ -34,7 +34,7 @@ struct ModsRows {
             if (const auto pack=openusm::mods::pack_bytes(path))
                 read(openusm::format::parse_pcpack_directory(pack->data(),pack->size()));
             else {
-                std::ifstream source(std::filesystem::path(path),std::ios::binary|std::ios::ate);
+                std::ifstream source(utf8(path),std::ios::binary|std::ios::ate); // [linux-port] native path
                 read(read_pack_rows(source));
             }
         }

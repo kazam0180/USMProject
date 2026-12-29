@@ -169,6 +169,8 @@ def check(root, names=(), everything=False):
                 problems.append((entry, 0, 'Remaster file ' + ('missing' if has_remaster else 'left in a tree without that edition')))
     counts = dict(files=len(seen), links=0, text=0)
     for name in seen:
+        if name.startswith(('port/linux/mingw-include/', 'port/linux/ffmpeg-static/')):  # [linux-port] vendored headers/build inputs, like /third_party/ authors
+            continue
         path = os.path.join(root, name)
         low = name.lower()
         ext = os.path.splitext(low)[1]

@@ -401,9 +401,10 @@
     // The sun shadows of a distant district: built once, one district a frame.
     void build_scenery(const Frame& f) {
         const auto waiting = std::find_if(f.scenery.begin(),f.scenery.end(),[](const auto* item) {
-            return item->solid >= 3 && !item->accel; });
+            const auto* mesh = static_cast<const VulkanScenery*>(item);
+            return mesh->solid >= 3 && !mesh->accel; });
         if (waiting == f.scenery.end()) return;
-        auto& item = **waiting;
+        auto& item = *static_cast<VulkanScenery*>(*waiting);
         auto shape = info<VkAccelerationStructureGeometryKHR>(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR);
         shape.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
         shape.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
@@ -470,7 +471,7 @@
         };
         if (solid_count) put(solid_accel.address,0,1);
         if (moving) put(moving_accel.address,solid_draws,1);
-        for (const auto* item : f.scenery) if (item->accel) put(item->accel_address,0,2);
+        for (const auto* raw : f.scenery) { const auto* item = static_cast<const VulkanScenery*>(raw); if (item->accel) put(item->accel_address,0,2); }
         if (!placed.empty()) std::memcpy(instances.mapped,placed.data(),placed.size()*sizeof(placed.front()));
         auto shape = info<VkAccelerationStructureGeometryKHR>(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR);
         shape.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -725,7 +726,7 @@
     std::uint32_t bound_scenery = 0;  // Draw::scenery of the bound buffers
     void bind_scenery(std::uint32_t which) {
         if (!which) return bind_mesh();
-        const auto& item = *drawn_frame->scenery.at(which-1);
+        const auto& item = *static_cast<VulkanScenery*>(drawn_frame->scenery.at(which-1));
         const VkBuffer buffers[]{item.buffer.handle,item.buffer.handle};
         const VkDeviceSize offsets[]{0,item.positions};
         vkCmdBindVertexBuffers(s.command,0,2,buffers,offsets);

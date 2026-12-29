@@ -34,7 +34,7 @@
         wipe.frames = 0;
         wipe.reveal = 0.95f;
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_view->set_wipe({1,1,0});
+        if (render_view) render_view->set_wipe({1,1,0});
 #endif
     }
     // Which picture a menu state is; states of one screen change without a wipe.
@@ -142,10 +142,10 @@
     // Once per presented frame, before anything is drawn.
     void wipe_update() {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!vulkan_view) return;
+        if (!render_view) return;
         if (!wipes_on()) {
             wipe.step = WipeStep::None;
-            vulkan_view->set_wipe({});
+            render_view->set_wipe({});
             return;
         }
         if (!front_overlay()) wipe_screen = 0;
@@ -168,7 +168,7 @@
         if (wipe.step == WipeStep::Reveal && elapsed >= wipe.reveal) wipe.step = WipeStep::None;
         wipe_trace();
         floor_report();
-        openusm::render::VulkanViewport::Wipe picture;
+        openusm::render::Viewport::Wipe picture;
         const auto smooth = [](float t) { t = std::clamp(t,0.0f,1.0f); return t*t*(3-2*t); };
         switch (wipe.step) {
         case WipeStep::None: break;
@@ -177,7 +177,7 @@
         case WipeStep::Reveal: picture = {2,smooth(elapsed/wipe.reveal),0}; break;
         }
         picture.seconds = static_cast<float>(GetTickCount64()%100000)*0.001f;
-        vulkan_view->set_wipe(picture);
+        render_view->set_wipe(picture);
 #endif
     }
     // Runs `action` under the shadow. False: do it now (no wipes, or already black).

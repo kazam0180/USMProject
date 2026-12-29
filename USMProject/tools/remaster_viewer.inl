@@ -27,7 +27,7 @@
     Interfaces interfaces() const { return options.remaster_ui ? options.interfaces : Interfaces{0,0}; }  // --retail-ui: none
     bool ui_new([[maybe_unused]] Part part) const {
 #ifdef OPENUSM_HAS_VULKAN
-        return options.remaster_edition && options.remaster_ui && vulkan_view && options.interfaces.on(part);
+        return options.remaster_edition && options.remaster_ui && render_view && options.interfaces.on(part);
 #else
         return false;
 #endif
@@ -2006,7 +2006,7 @@
             remaster_front_key.clear();
             front.dirty = true;
 #ifdef OPENUSM_HAS_VULKAN
-            vulkan_view->invalidate_frozen_world();
+            render_view->invalidate_frozen_world();
 #endif
             if (bench_series) {
                 const auto landed = GetTickCount64();
@@ -2052,9 +2052,9 @@
 #endif
         }
 #ifdef OPENUSM_HAS_VULKAN
-        if (discard_preview && vulkan_view) {
+        if (discard_preview && render_view) {
             release_scenery();
-            vulkan_view->release_game_scene();
+            if (!options.opengl) static_cast<openusm::render::VulkanViewport*>(render_view.get())->release_game_scene(); // [linux-port] Vulkan-only
         }
 #endif
         return true;

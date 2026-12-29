@@ -4,6 +4,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#ifdef OPENUSM_LINUX_PORT
+#include <objbase.h> // [linux-port] COM decls the shim windows.h does not pull in
+#endif
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -51,7 +54,14 @@ PlayerMusic::Clip PlayerMusic::decode(const Path& file) {
     Ref<IMFMediaType> format,out;
     constexpr DWORD stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
     constexpr DWORD all=static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
-    if (FAILED(session.read(file.c_str(),nullptr,&reader.ptr)) ||
+#ifdef OPENUSM_LINUX_PORT
+    std::wstring wide_file; // [linux-port] MFCreateSourceReaderFromURL takes a wide path there too
+    for (char c : file.string()) wide_file.push_back(static_cast<wchar_t>(c));
+    const wchar_t* file_name = wide_file.c_str();
+#else
+    const auto* file_name = file.c_str();
+#endif
+    if (FAILED(session.read(file_name,nullptr,&reader.ptr)) ||
         FAILED(reader->SetStreamSelection(all,FALSE)) || FAILED(reader->SetStreamSelection(stream,TRUE)) ||
         FAILED(session.type(&format.ptr)) || FAILED(format->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio)) ||
         FAILED(format->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_PCM)) ||
@@ -106,7 +116,11 @@ void PlayerMusic::scan(const Path& root) noexcept {
             if(ec) continue;
             for (const auto& entry:std::filesystem::directory_iterator(folder)) {
                 if(bag.files.size()>=2048)break;
+#ifdef OPENUSM_LINUX_PORT
+                if (entry.path().extension().string()!=".mp3" || // [linux-port]
+#else
                 if (_wcsicmp(entry.path().extension().c_str(),L".mp3")!=0 ||
+#endif
                     !entry.is_regular_file(ec) || entry.is_symlink(ec) || entry.file_size(ec)>128u*1024*1024 || ec) continue;
                 bag.files.push_back(entry.path());
             }

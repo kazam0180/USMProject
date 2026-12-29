@@ -28,7 +28,7 @@
 
     bool can_open_photo() const {
 #ifdef OPENUSM_HAS_VULKAN
-        return vulkan_view && city && city->hero.health > 0 && !city->igc && !mission_movie &&
+        return render_view && city && city->hero.health > 0 && !city->igc && !mission_movie &&
                !city->death && !city->credits && !city->zoom_map.active() && !mission_screen_covered() &&
                city->hero.part < scene.parts.size() && scene.parts[city->hero.part].visible;
 #else
@@ -68,7 +68,7 @@
         photo = {};
         front_show(FrontPage::Pause);
 #ifdef OPENUSM_HAS_VULKAN
-        vulkan_view->invalidate_frozen_world();
+        render_view->invalidate_frozen_world();
 #endif
     }
 
@@ -335,9 +335,34 @@
             wchar_t name[96]{};
             std::swprintf(name,std::size(name),L"USMProject-%04u%02u%02u-%02u%02u%02u-%03u-%lu.png",
                 now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds,GetCurrentProcessId());
+#ifdef OPENUSM_LINUX_PORT
+            std::string narrow_name; // [linux-port]
+            for (const wchar_t* q = name; *q; ++q) narrow_name.push_back(static_cast<char>(*q));
+            const auto file = folder/narrow_name;
+            pending = file;
+            pending += ".tmp";
+#else
             const auto file = folder/name;
             pending = file;
             pending += L".tmp";
+#endif
+#ifdef OPENUSM_LINUX_PORT
+            { // [linux-port] PNG codec replaces WIC (stubbed on Linux)
+                for (std::size_t i = 3; i < bgra.size(); i += 4) bgra[i] = 255;
+                std::vector<std::uint8_t> png;
+                // bgra is BGRA order; the codec writes RGBA: swap R/B first.
+                std::vector<std::uint8_t> rgba(bgra.size());
+                for (std::size_t i = 0; i + 3 < bgra.size(); i += 4) {
+                    rgba[i] = bgra[i+2]; rgba[i+1] = bgra[i+1]; rgba[i+2] = bgra[i]; rgba[i+3] = bgra[i+3];
+                }
+                if (!openusm::port::encode_png_rgba(photo_width,photo_height,rgba.data(),rgba.size(),png))
+                    fail("PNG encode failed");
+                std::ofstream out(pending,std::ios::binary|std::ios::trunc);
+                if (!out) fail("Open photo file");
+                out.write(reinterpret_cast<const char*>(png.data()),static_cast<std::streamsize>(png.size()));
+                if (!out) fail("Write photo");
+            }
+#else
             {
                 struct Apartment {
                     HRESULT result = CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
@@ -365,11 +390,20 @@
                 require_hr(frame->Commit(),"Finish PNG frame");
                 require_hr(encoder->Commit(),"Finish PNG");
             }
+#endif
+#ifdef OPENUSM_LINUX_PORT
+            { std::error_code ec; std::filesystem::rename(pending,file,ec); if (ec) fail("Could not save photo"); } // [linux-port]
+#else
             if (!MoveFileExW(pending.c_str(),file.c_str(),0)) fail("Could not save photo");
+#endif
             std::printf("PHOTO_SAVED %ux%u %s\n",width,height,utf8(file.wstring()).c_str());
             photo_notice(true);
         } catch (const std::exception& error) {
+#ifdef OPENUSM_LINUX_PORT
+            if (!pending.empty()) { std::error_code ec; std::filesystem::remove(pending,ec); } // [linux-port]
+#else
             if (!pending.empty()) DeleteFileW(pending.c_str());
+#endif
             std::fprintf(stderr,"USMProject photo: %s\n",error.what());
             photo_notice(false);
         }

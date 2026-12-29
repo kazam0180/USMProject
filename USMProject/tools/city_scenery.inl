@@ -62,7 +62,7 @@ struct CitySceneryJob {
     std::map<std::uint32_t,bool> shown;  // CityWalk::map_shown and map_moved
     std::set<std::uint32_t> moved;
 #ifdef OPENUSM_HAS_VULKAN
-    openusm::render::VulkanViewport* viewport = nullptr;
+    openusm::render::Viewport* viewport = nullptr;
 #endif
     CityScenery result;
     std::exception_ptr error;

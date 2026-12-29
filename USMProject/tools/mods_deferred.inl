@@ -25,7 +25,7 @@
     // attached. The regular wander controller owns movement and the clock.
     void test_swing_sequence(std::size_t tick,const std::wstring& capture) {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!options.hidden || !vulkan_view || tick%2u || capture.empty()) return;
+        if (!options.hidden || !render_view || tick%2u || capture.empty()) return;
         static const bool requested=std::getenv("OPENUSM_TEST_SWING")!=nullptr;
         static unsigned taken=0;
         if (!requested || taken>=12u) return;

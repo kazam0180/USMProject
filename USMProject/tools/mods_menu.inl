@@ -78,7 +78,7 @@
         }
         hud_state.reset();
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view && (!scene.textures.empty() || !effect_images.empty())) vulkan_scene_dirty=true;
+        if (render_view && (!scene.textures.empty() || !effect_images.empty())) vulkan_scene_dirty=true;
 #endif
         if (device_ready) {
             std::vector<Com<IDirect3DTexture9>> fresh;
@@ -300,7 +300,7 @@
         else if (key=='O' && !options.hidden) {
             std::error_code ec;
             std::filesystem::create_directories(mods.folder,ec);
-            if (!ec) ShellExecuteW(window,L"open",mods.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            if (!ec) ShellExecuteW(window,L"open",wide(mods.folder.u8string()).c_str(),nullptr,nullptr,SW_SHOWNORMAL); // [linux-port] wide path
         } else if (key==VK_RETURN) {
             static constexpr WPARAM commands[]={VK_SPACE,'U','J',VK_TAB,'C','R','O','D','N','E','X',VK_NEXT};
             static_assert(std::size(commands)==2*kModsColumns);

@@ -39,7 +39,7 @@
     }
     std::size_t draw_far_level() const {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!city || !vulkan_view) return 0;
+        if (!city || !render_view) return 0;
         // A tool that measures or compares the retail picture gets the retail distances.
         return configured_draw_far_level(options.hidden ? 0u : openusm::world::draw_reach::kDrawFarDefault);
 #else
@@ -126,10 +126,10 @@
             }
             const bool wanted = !job->cancelled.load(std::memory_order_relaxed) && away(at) <= far_level.detail &&
                                 !walk.sectors.count(at) && walk.district_variant(at) == job->variant;
-            if (wanted && job->result.mesh && !openusm::render::VulkanViewport::scenery_resident(*job->result.mesh)) {
+            if (wanted && job->result.mesh && !render_view->scenery_resident(*job->result.mesh)) {
                 // Leave the old shell (or the skyline) visible throughout the
                 // transfer, then promote the finished replacement atomically.
-                vulkan_view->upload_scenery(job->result.mesh,background);
+                render_view->upload_scenery(job->result.mesh,background);
                 scenery_job = std::move(job);
             } else if (wanted) {
                 auto& block = scenery[at];
@@ -142,8 +142,8 @@
                 if (options.hidden)
                     std::printf("SCENERY name=%s draws=%zu triangles=%zu bytes=%zu disk_ms=%.1f decode_ms=%.1f join_ms=%.1f textures_mb=%.1f\n",
                                 walk.districts[at].name.c_str(),block.data.batches.size(),block.data.triangles,
-                                block.data.mesh ? openusm::render::VulkanViewport::scenery_bytes(*block.data.mesh) : 0,job->disk_ms,
-                                job->decode_ms,job->join_ms,static_cast<double>(vulkan_view->scenery_picture_bytes())/1048576);
+                                block.data.mesh ? render_view->scenery_bytes(*block.data.mesh) : 0,job->disk_ms,
+                                job->decode_ms,job->join_ms,static_cast<double>(render_view->scenery_picture_bytes())/1048576);
             }
         }
 
@@ -151,7 +151,7 @@
         scenery_eye = eye;
         const auto chosen_mb = options.remaster_edition ? options.resources[resource_settings::SceneryMb] : 0u;
         const std::size_t budget = (chosen_mb ? chosen_mb : far_level.megabytes)<<20;
-        const auto used = [&] { return scenery_total+vulkan_view->scenery_picture_bytes(); };
+        const auto used = [&] { return scenery_total+render_view->scenery_picture_bytes(); };
         const float step = cut ? 1 : openusm::world::draw_reach::kOpacityStep*60*elapsed;
         scenery_total = 0;
         for (auto it = scenery.begin(); it != scenery.end();) {
@@ -162,7 +162,7 @@
                 it = scenery.erase(it);
                 continue;
             }
-            if (block.data.mesh) scenery_total += openusm::render::VulkanViewport::scenery_bytes(*block.data.mesh);
+            if (block.data.mesh) scenery_total += render_view->scenery_bytes(*block.data.mesh);
             const bool resident = walk.sectors.count(it->first) != 0;
             const bool ready = block.data.mesh != nullptr;
             for (auto& tier : block.data.tiers) {
@@ -235,7 +235,7 @@
                     if (walk.district_locks.locked(i) && !(walk.district_flags[i]&0x22u) && away(i) <= far_level.detail)
                         std::printf("SCENERY_LOCKED name=%s\n",walk.districts[i].name.c_str());
                 std::printf("SCENERY_READY level=%zu districts=%zu mesh_mb=%.1f textures_mb=%.1f\n",scenery_of.level,scenery.size(),
-                            static_cast<double>(scenery_total)/1048576,static_cast<double>(vulkan_view->scenery_picture_bytes())/1048576);
+                            static_cast<double>(scenery_total)/1048576,static_cast<double>(render_view->scenery_picture_bytes())/1048576);
             }
             return;
         }
@@ -265,7 +265,7 @@
         job.nearest_limit = nearest_limit(best);
         job.shown = walk.map_shown;
         job.moved = walk.map_moved;
-        job.viewport = vulkan_view.get();
+        job.viewport = render_view.get();
         scenery_busy = true;
         job.work = background ? CreateThreadpoolWork(&CitySceneryJob::callback,&job,nullptr) : nullptr;
         if (job.work) SubmitThreadpoolWork(job.work);
@@ -292,7 +292,7 @@
                 block.made_for = state;
                 block.draws.clear();
                 const auto slot = [&](const std::optional<std::size_t>& index) {
-                    return index ? VulkanViewport::scenery_texture(*data.mesh,*index) : 0u; };
+                    return index ? render_view->scenery_texture(*data.mesh,*index) : 0u; };
                 for (const auto& batch : data.batches) {
                     const bool culled = batch.front_faces_only || !batch.surface.two_sided;
                     const auto pass = batch.translucent ? (batch.depth_layer ? (batch.additive ? Pass::AdditiveDecal : Pass::Decal)

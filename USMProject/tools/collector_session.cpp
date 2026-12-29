@@ -9,6 +9,41 @@
 #include "collector_pcm.h"
 #include <cstdio>
 #include <cstdlib>
+namespace { // [linux-port] narrow<->wide helpers (viewer has its own in asset_viewer_win32.cpp)
+std::string utf8_local(const wchar_t* text) {
+    std::string out;
+    if (!text) return out;
+    for (const wchar_t* p = text; *p; ++p) {
+        std::uint32_t cp = static_cast<std::uint32_t>(*p);
+        if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (std::uint32_t{p[1]} - 0xDC00);
+            ++p;
+        }
+        if (cp < 0x80) out += char(cp);
+        else if (cp < 0x800) { out += char(0xC0 | (cp >> 6)); out += char(0x80 | (cp & 63)); }
+        else if (cp < 0x10000) { out += char(0xE0 | (cp >> 12)); out += char(0x80 | ((cp >> 6) & 63)); out += char(0x80 | (cp & 63)); }
+        else { out += char(0xF0 | (cp >> 18)); out += char(0x80 | ((cp >> 12) & 63)); out += char(0x80 | ((cp >> 6) & 63)); out += char(0x80 | (cp & 63)); }
+    }
+    return out;
+}
+std::wstring wide_local(const std::string& text) {
+    std::wstring out;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        std::uint32_t cp = c;
+        std::size_t n = 1;
+        if (c >= 0xF0) { cp = c & 7; n = 4; }
+        else if (c >= 0xE0) { cp = c & 15; n = 3; }
+        else if (c >= 0xC0) { cp = c & 31; n = 2; }
+        if (i + n > text.size()) break;
+        for (std::size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 63);
+        out += wchar_t(cp);
+        i += n;
+    }
+    return out;
+}
+} // namespace
+
 namespace openusm::collector {
 struct Session::Job {
     HANDLE thread=nullptr;
@@ -46,14 +81,14 @@ bool Session::begin(GameAudio& audio,const std::filesystem::path& root,std::stri
     if (!movie.empty()) try {
         namespace fs=std::filesystem;
         fs::path iso;
-        if (const auto* file=_wgetenv(L"OPENUSM_COLLECTOR_ISO")) iso=file;
+        if (const auto* file=_wgetenv(L"OPENUSM_COLLECTOR_ISO")) iso=fs::path(utf8_local(file)); // [linux-port] narrow path
         else {
             auto folder=root;
             for (int i=0;i<5;++i) folder=folder.parent_path();
             std::error_code ec;
-            for (fs::directory_iterator it(folder/L"ps2",ec),end; !ec && it!=end;it.increment(ec)) {
+            for (fs::directory_iterator it(folder/"ps2",ec),end; !ec && it!=end;it.increment(ec)) { // [linux-port] narrow path
                 const auto& path=it->path();
-                if (_wcsicmp(path.extension().c_str(),L".iso")==0 && it->is_regular_file(ec) && lookup(path,movie)) {
+                if (_wcsicmp(wide_local(path.extension().u8string()).c_str(),L".iso")==0 && it->is_regular_file(ec) && lookup(path,movie)) { // [linux-port] wide path
                     iso=path; break;
                 }
             }

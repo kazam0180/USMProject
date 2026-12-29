@@ -1,7 +1,7 @@
 // Members of App: the city map (M) of the remastered interface. The game's
 // ZoomMap keeps flying the camera over the real city and says what may be shown;
 // this file shows it: own icons, a legend of filters, a clock of the hour.
-// Every piece is painted once and kept by the GPU (VulkanViewport::Stamp): a
+// Every piece is painted once and kept by the GPU (Viewport::Stamp): a
 // frame only moves them, and a panel repaints alone when what it says changes.
 
     using RmPin = openusm::remaster::Pin;
@@ -289,7 +289,7 @@
         const auto w = static_cast<float>(image.width), h = static_cast<float>(image.height);
         const auto ww = static_cast<float>(std::max(1u,width)), wh = static_cast<float>(std::max(1u,height));
         kept.share = {(static_cast<float>(at[0])+w/2)/ww,(static_cast<float>(at[1])+h/2)/wh,w/ww,h/wh};
-        vulkan_view->set_stamp(which,image);
+        render_view->set_stamp(which,image);
     }
     // The page under it all depends on the window alone. It is the one large
     // picture here, so it is painted when the city starts, not when M is pressed.
@@ -306,7 +306,7 @@
         rmap.paint->map(page);
         kept.zones = rmap.paint->zones();
         kept.share = {0.5f,0.5f,1,1};
-        vulkan_view->set_stamp(RemasterMap::kPage,rmap.paint->finish());
+        render_view->set_stamp(RemasterMap::kPage,rmap.paint->finish());
 #endif
     }
     void remaster_map_frame() {
@@ -322,7 +322,7 @@
         rmap.at = now;
         if (!rmap.started) {  // the HUD, its words and its cards, leaves in the same frame
             rmap.started = true;
-            for (std::size_t i = 0; i <= kTipCard; ++i) vulkan_view->set_card_pose(i,{});
+            for (std::size_t i = 0; i <= kTipCard; ++i) render_view->set_card_pose(i,{});
             RmImage blank;
             blank.width = blank.height = 16;
             blank.row_stride = 64;
@@ -505,7 +505,7 @@
         }
 
         // ----- places -----
-        std::vector<openusm::render::VulkanViewport::Stamp> out;
+        std::vector<openusm::render::Viewport::Stamp> out;
         const auto put_panel = [&](std::size_t which, float dx, float dy) {
             const auto& s = rmap.panels[which].share;
             out.push_back({which,s[0]+dx*(1-ease),s[1]+dy*(1-ease),s[2],s[3],0,std::min(1.0f,in_*1.4f)});
@@ -521,7 +521,7 @@
             const auto want = static_cast<unsigned>(std::lround(std::ceil(std::min(pixels,base*1.25f)/step-0.01f)*step));
             if (rmap.pin_pixels[slot] != want) {
                 rmap.pin_pixels[slot] = want;
-                vulkan_view->set_stamp(RemasterMap::kPins+slot,rmap.paint->pin(pin,want));
+                render_view->set_stamp(RemasterMap::kPins+slot,rmap.paint->pin(pin,want));
             }
             put(RemasterMap::kPins+slot,x,y,pixels,pixels,angle,alpha);
         };
@@ -537,7 +537,7 @@
         const auto ring_pixels = static_cast<unsigned>(std::lround(120*scale));
         if (auto& ring = rmap.panels[RemasterMap::kRing]; ring.key != std::to_wstring(ring_pixels)) {
             ring.key = std::to_wstring(ring_pixels);
-            vulkan_view->set_stamp(RemasterMap::kRing,rmap.paint->pin_ring(ring_pixels));
+            render_view->set_stamp(RemasterMap::kRing,rmap.paint->pin_ring(ring_pixels));
         }
         for (const auto& start : rmap.starts)
             if (map.tracking(start.destination))
@@ -579,7 +579,7 @@
             const float hw = s[2]*ww/2, hh = s[3]*wh/2;
             put(RemasterMap::kTip,std::clamp(tx,hw+4,ww-hw-4),std::max(hh+4,ty-size*0.72f-hh),hw*2,hh*2,0,in_);
         }
-        vulkan_view->place_stamps(std::move(out));
+        render_view->place_stamps(std::move(out));
 #endif
     }
 

@@ -69,8 +69,8 @@
         return page_shown && !render_stages::on(render_stages::Panels) ? 0u : picture_level();
     }
     unsigned picture_level() const {
-        if (!options.remaster_edition || !vulkan_view || !vulkan_view->enhanced_available()) return 0;
-        const unsigned best = vulkan_view->rays_available() ? 3 : 1;
+        if (!options.remaster_edition || !render_view || !render_view->enhanced_available()) return 0;
+        const unsigned best = render_view->rays_available() ? 3 : 1;
         return std::min(options.picture,best);
     }
     float picture_scale() const {

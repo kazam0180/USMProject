@@ -2,7 +2,7 @@
 // extra simulation steps. The existing wander driver supplies 120 inputs/s.
     void test_wander_frame(std::size_t step_count) {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!options.hidden || !vulkan_view || step_count%6u) return;
+        if (!options.hidden || !render_view || step_count%6u) return;
         static const bool enabled=std::getenv("OPENUSM_TEST_SOAK")!=nullptr;
         if (!enabled) return;
         if (!city->background_streaming) fail("Endurance test needs --background-streaming");

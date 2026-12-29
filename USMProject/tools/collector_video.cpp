@@ -57,7 +57,8 @@ struct Stream {
         const auto& input=*static_cast<const Input*>(opaque);
         std::unique_ptr<Stream> stream(new(std::nothrow) Stream);
         if (!stream) return -1;
-        stream->file=CreateFileW(input.path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+        const std::wstring wide_path(input.path.u8string().begin(),input.path.u8string().end()); // [linux-port] narrowed path -> wide for shim
+        stream->file=CreateFileW(wide_path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
         LARGE_INTEGER bytes{};
         if (stream->file==INVALID_HANDLE_VALUE || !GetFileSizeEx(stream->file,&bytes) || bytes.QuadPart<=0) return -1;
@@ -115,7 +116,7 @@ struct Player::Impl {
         wchar_t dir[MAX_PATH]{};
         if (FAILED(SHGetFolderPathW(nullptr,CSIDL_PROGRAM_FILES,nullptr,SHGFP_TYPE_CURRENT,dir))) return false;
         const auto path=std::filesystem::path(dir)/L"VideoLAN"/L"VLC"/L"libvlc.dll";
-        module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        module=LoadLibraryExW(std::wstring(path.u8string().begin(),path.u8string().end()).c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32); // [linux-port] wide path
         return module && bind_api(module,"libvlc_get_version",version) && !std::strncmp(version(),"3.",2) &&
             bind_api(module,"libvlc_new",create) && bind_api(module,"libvlc_release",release) &&
             bind_api(module,"libvlc_media_new_callbacks",media_new) && bind_api(module,"libvlc_media_release",media_release) &&

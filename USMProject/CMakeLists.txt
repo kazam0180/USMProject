@@ -34,6 +34,7 @@ option(OPENUSM_BUILD_TESTS "Build the USMProject test suite" ON)
 option(OPENUSM_BUILD_TOOLS "Build the USMProject host tools" ON)
 option(OPENUSM_WERROR      "Treat warnings as errors" OFF)
 option(OPENUSM_VULKAN      "Build the optional Vulkan backend for the Windows viewer" OFF)
+option(OPENUSM_LINUX_GAME "[linux-port] Build the native SDL/Vulkan game frontend (port/linux)" OFF)
 
 # The Remaster edition is a set of extra files, listed in remaster_files.txt.
 # A tree without them builds the Original edition alone; nothing else changes.
@@ -666,6 +667,104 @@ if(OPENUSM_BUILD_TOOLS)
       target_include_directories(asset_viewer_win32 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
       target_link_libraries(asset_viewer_win32 PRIVATE USMProject_volk)
     endif()
+  endif()
+  # [linux-port] Native Linux game: the Win32 viewer sources compiled against
+  # the SDL2 shim in ../port/linux (MinGW declarations + winshim.cpp), SDL2
+  # audio behind the existing GameAudio logic, SDL-created Vulkan surface.
+  # The D3D9 renderer is never entered (Vulkan is the Linux default); its
+  # code is compiled against stub declarations and Direct3DCreate9 fails.
+  if(OPENUSM_LINUX_GAME)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo) # [linux-port] Cairo GDI+ backend
+    # [linux-port] FFmpeg: prefer the bundled minimal static build
+    # (Bink demuxer/decoders only, LGPL) so the game does not depend on the
+    # host libavcodec SONAME (61 vs 62 across distros broke loading).
+    set(OPENUSM_FFMPEG_STATIC "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/ffmpeg-static")
+    set(OPENUSM_FFMPEG_LIBS "")
+    set(OPENUSM_FFMPEG_INCLUDE "")
+    if(EXISTS "${OPENUSM_FFMPEG_STATIC}/include/libavcodec/avcodec.h")
+      set(OPENUSM_FFMPEG_INCLUDE "${OPENUSM_FFMPEG_STATIC}/include")
+      set(OPENUSM_FFMPEG_LIBS
+        "${OPENUSM_FFMPEG_STATIC}/lib/libavformat.a"
+        "${OPENUSM_FFMPEG_STATIC}/lib/libavcodec.a"
+        "${OPENUSM_FFMPEG_STATIC}/lib/libswresample.a"
+        "${OPENUSM_FFMPEG_STATIC}/lib/libswscale.a"
+        "${OPENUSM_FFMPEG_STATIC}/lib/libavutil.a")
+    else()
+      pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec) # [linux-port] FFmpeg Bink movies (upstream movie_win32)
+      pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET libavformat)
+      pkg_check_modules(SWSCALE REQUIRED IMPORTED_TARGET libswscale)
+      pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
+      pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil) # [linux-port] av_dict_* used by movie player
+      set(OPENUSM_FFMPEG_LIBS PkgConfig::AVCODEC PkgConfig::AVFORMAT PkgConfig::SWSCALE PkgConfig::SWRESAMPLE PkgConfig::AVUTIL)
+    endif()
+    find_package(ZLIB REQUIRED)
+    find_package(Threads REQUIRED)
+    find_program(OPENUSM_LINUX_GLSLANG NAMES glslangValidator)
+    if(NOT OPENUSM_LINUX_GLSLANG)
+      message(FATAL_ERROR "[linux-port] OPENUSM_LINUX_GAME needs glslangValidator (glslang-tools)")
+    endif()
+    enable_language(C) # [linux-port] volk is C; main project is CXX-only
+    add_library(usmp_volk_linux STATIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk/volk.c")
+    target_include_directories(usmp_volk_linux SYSTEM PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan")
+    target_compile_definitions(usmp_volk_linux PRIVATE NOMINMAX=)
+    set(linux_shader_headers)
+    foreach(stage vert frag)
+      set(linux_shader_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/shaders/viewport.${stage}")
+      set(linux_shader_hdr "${CMAKE_CURRENT_BINARY_DIR}/viewport_${stage}.h")
+      add_custom_command(OUTPUT "${linux_shader_hdr}"
+        COMMAND "${OPENUSM_LINUX_GLSLANG}" -V --target-env vulkan1.0 --vn "viewport_${stage}" -o "${linux_shader_hdr}" "${linux_shader_src}"
+        DEPENDS "${linux_shader_src}" VERBATIM)
+      list(APPEND linux_shader_headers "${linux_shader_hdr}")
+    endforeach()
+    if(OPENUSM_REMASTER)
+      set(linux_enhanced_shaders
+        full_vert=full.vert world_vert=world.vert world_frag=world.frag stain_frag=world.frag:DECAL
+        effect_frag=effect.frag cube_frag=cube.frag rays_frag=rays.frag rays_frag_rays=rays.frag:RAYS
+        light_frag=light.frag light_frag_rays=light.frag:RAYS fog_frag=fog.frag fog_frag_rays=fog.frag:RAYS
+        blur_frag=blur.frag copy_frag=copy.frag temporal_frag=temporal.frag bloom_frag=bloom.frag
+        final_frag=final.frag rain_frag=rain.frag hdr_frag=hdr.frag detail_comp=detail.comp)
+      foreach(entry ${linux_enhanced_shaders})
+        string(REGEX MATCH "^([a-z_]+)=([a-z.]+):?([A-Z]*)$" matched "${entry}")
+        set(linux_enh_name "enh_${CMAKE_MATCH_1}") # [linux-port] enhanced_shaders.h includes enh_*.h
+        set(linux_enh_define)
+        if(CMAKE_MATCH_3)
+          set(linux_enh_define "-D${CMAKE_MATCH_3}")
+        endif()
+        set(linux_enh_folder "${CMAKE_CURRENT_SOURCE_DIR}/tools/shaders/enhanced")
+        set(linux_enh_src "${linux_enh_folder}/${CMAKE_MATCH_2}")
+        set(linux_enh_hdr "${CMAKE_CURRENT_BINARY_DIR}/${linux_enh_name}.h")
+        add_custom_command(OUTPUT "${linux_enh_hdr}"
+          COMMAND "${OPENUSM_LINUX_GLSLANG}" -V --target-env vulkan1.2 ${linux_enh_define} --vn "${linux_enh_name}" -o "${linux_enh_hdr}" "${linux_enh_src}"
+          DEPENDS "${linux_enh_folder}/lighting_passes.glsl" "${linux_enh_src}" "${linux_enh_folder}/common.glsl" "${linux_enh_folder}/material.glsl" "${linux_enh_folder}/seen.glsl" "${linux_enh_folder}/beams.glsl" "${linux_enh_folder}/../comic.glsl" VERBATIM)
+        list(APPEND linux_shader_headers "${linux_enh_hdr}")
+      endforeach()
+    endif()
+    add_executable(asset_viewer_linux
+      tools/asset_viewer_win32.cpp tools/mods_runtime.cpp tools/collector_session.cpp
+      tools/collector_video.cpp tools/ui_language.cpp tools/player_music.cpp tools/vulkan_viewport.cpp
+      ../port/linux/winshim.cpp ../port/linux/main_linux.cpp ../port/linux/game_audio_linux.cpp
+      ../port/linux/png_codec.cpp ../port/linux/gdi_stub.cpp ../port/linux/gdi_raster.cpp
+      ../port/linux/controller_linux.cpp ../port/linux/movie_linux.cpp)
+    if(OPENUSM_REMASTER)
+      target_sources(asset_viewer_linux PRIVATE tools/remaster_ui_win32.cpp)
+    endif()
+    target_sources(asset_viewer_linux PRIVATE ${linux_shader_headers})
+    set_target_properties(asset_viewer_linux PROPERTIES OUTPUT_NAME usmproject-game)
+    target_compile_definitions(asset_viewer_linux PRIVATE
+      OPENUSM_LINUX_PORT OPENUSM_HAS_VULKAN USMPROJECT_VERSION="${PROJECT_VERSION}" OPENUSM_REMASTER=$<BOOL:${OPENUSM_REMASTER}>) # [linux-port] session_report.h # [linux-port] OpenGL backend
+    target_include_directories(asset_viewer_linux PRIVATE
+      ${OPENUSM_FFMPEG_INCLUDE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/mingw-include"
+      "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/engine"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools" "${CMAKE_CURRENT_BINARY_DIR}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan")
+    target_compile_options(asset_viewer_linux PRIVATE
+      -include "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/shim_prefix.h")
+    target_link_libraries(asset_viewer_linux PRIVATE USMProject_core usmp_volk_linux
+      PkgConfig::SDL2 PkgConfig::CAIRO ${OPENUSM_FFMPEG_LIBS} ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS}) # [linux-port] Cairo+FFmpeg+OpenGL backends
   endif()
 endif()
 

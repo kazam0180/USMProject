@@ -2,7 +2,13 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #define NOMINMAX
+#ifdef OPENUSM_LINUX_PORT
+#include <SDL.h> // [linux-port] surface via SDL (xcb/wayland chosen by SDL)
+#include <SDL_vulkan.h>
+#include "../../port/linux/winshim.h"
+#else
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <chrono>
 #include <volk.h>
 
@@ -303,13 +309,13 @@ struct VulkanViewport::State {
     std::vector<std::pair<VkDescriptorSet,VkImageView>> scenery_descriptors;  // by slot
     std::vector<std::uint32_t> scenery_free, scenery_fresh;  // slots; `fresh`: new to the remastered picture
     VkDeviceSize scenery_texture_bytes = 0;
-    std::vector<std::shared_ptr<Scenery>> scenery_queue;
+    std::vector<std::shared_ptr<VulkanScenery>> scenery_queue; // [linux-port]
     bool scenery_rays = false;
     void retire(RetiredScenery item);
     void free_retired_scenery(bool flush = false);
     void release_scenery();
     void make_scenery_image(Image& image, VkExtent2D size, std::uint32_t levels);
-    std::shared_ptr<Scenery> prepare_scenery(const SceneryModel& model);
+    std::shared_ptr<VulkanScenery> prepare_scenery(const SceneryModel& model); // [linux-port]
     void record_scenery_uploads();
 
     HWND output_window{};
@@ -320,7 +326,7 @@ struct VulkanViewport::State {
         std::vector<VulkanCandidate> choices;
         std::vector<VkPhysicalDeviceProperties> details;
     };
-    DeviceList discover();
+    DeviceList discover(HWND window = nullptr); // [linux-port] window enables the SDL platform extension
     void init(HWND hwnd,bool allow_enhanced,bool safe);
     VkResult open_adapter(const VkPhysicalDeviceProperties& properties,std::uint32_t api_version,
                           bool allow_enhanced,bool& can_enhance,bool& can_trace);
@@ -381,7 +387,7 @@ struct RowFirst {
     }
 };
 
-struct VulkanViewport::Geometry {
+struct VulkanViewport::Geometry : Viewport::Geometry { // [linux-port]
     explicit Geometry(State& state) : owner(state) {}
     ~Geometry() {
         owner.destroy(vertices);
@@ -436,7 +442,9 @@ VkResult VulkanViewport::State::open_adapter(const VkPhysicalDeviceProperties& p
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+#ifndef OPENUSM_LINUX_PORT // [linux-port] extension absent from trimmed headers
     if (avoid_exclusive) device_extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+#endif
     // Optional features for enhanced lighting.
     auto wanted = info<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
     auto wanted12 = info<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
@@ -526,7 +534,7 @@ VkResult VulkanViewport::State::open_adapter(const VkPhysicalDeviceProperties& p
     return status;
 }
 
-VulkanViewport::State::DeviceList VulkanViewport::State::discover() {
+VulkanViewport::State::DeviceList VulkanViewport::State::discover(HWND window) {
     check(volkInitialize(),"Load Vulkan runtime");
     auto app = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.pApplicationName = "USMProject";
@@ -534,7 +542,26 @@ VulkanViewport::State::DeviceList VulkanViewport::State::discover() {
     if (vkEnumerateInstanceVersion)
         check(vkEnumerateInstanceVersion(&loader_version),"Query Vulkan loader version");
     app.apiVersion = std::min(loader_version,VK_API_VERSION_1_2);
+#ifdef OPENUSM_LINUX_PORT
+    // [linux-port] The windowless --list-gpus probe has no SDL window, so it
+    // gets only the generic surface extension; the real init path passes its
+    // window and negotiates that window's platform surface extension here.
+    SDL_Vulkan_LoadLibrary(nullptr);
+    std::vector<const char*> instance_extensions{VK_KHR_SURFACE_EXTENSION_NAME};
+    if (window) {
+        std::uint32_t sdl_ext_count = 0;
+        if (SDL_Window* sdl_window = usmp_sdl_window(window)) {
+            if (SDL_Vulkan_GetInstanceExtensions(sdl_window,&sdl_ext_count,nullptr) == SDL_TRUE) {
+                std::vector<const char*> sdl_exts(sdl_ext_count);
+                if (SDL_Vulkan_GetInstanceExtensions(sdl_window,&sdl_ext_count,sdl_exts.data()) == SDL_TRUE)
+                    for (const char* e : sdl_exts)
+                        if (std::strcmp(e,VK_KHR_SURFACE_EXTENSION_NAME) != 0) instance_extensions.push_back(e);
+            }
+        }
+    }
+#else
     std::vector<const char*> instance_extensions{VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#endif
     auto instance_info = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
     std::uint32_t offered = 0;
     check(vkEnumerateInstanceExtensionProperties(nullptr,&offered,nullptr),"Count instance extensions");
@@ -619,8 +646,10 @@ std::optional<std::uint32_t> presentation_family(VkPhysicalDevice candidate,VkSu
         if (!(properties[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)) continue;
         VkBool32 presents=VK_FALSE;
         if (target) check(vkGetPhysicalDeviceSurfaceSupportKHR(candidate,i,target,&presents),"Query Vulkan present queue");
+#ifndef OPENUSM_LINUX_PORT // [linux-port] no Win32 presentation on Linux
         else if (vkGetPhysicalDeviceWin32PresentationSupportKHR)
             presents=vkGetPhysicalDeviceWin32PresentationSupportKHR(candidate,i);
+#endif
         if (presents) return i;
     }
     return std::nullopt;
@@ -645,11 +674,17 @@ void VulkanViewport::State::init(HWND hwnd,bool allow_enhanced,bool safe) {
     output_window=hwnd;
     safe_graphics=safe;
     usm_report::line("Vulkan: compatibility=%d request_enhanced=%d",safe,allow_enhanced);
-    auto devices=discover();
+    auto devices=discover(hwnd); // [linux-port] supplies the SDL platform extension
+#ifdef OPENUSM_LINUX_PORT
+    // [linux-port] SDL creates the platform surface through the Vulkan loader.
+    if (SDL_Vulkan_CreateSurface(usmp_sdl_window(hwnd),instance,&surface) == SDL_FALSE)
+        throw std::runtime_error(std::string("Create Vulkan surface (")+SDL_GetError()+")");
+#else
     auto surface_info = info<VkWin32SurfaceCreateInfoKHR>(VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR);
     surface_info.hinstance = GetModuleHandleW(nullptr);
     surface_info.hwnd = hwnd;
     check(vkCreateWin32SurfaceKHR(instance,&surface_info,nullptr,&surface),"Create Vulkan Win32 surface");
+#endif
     const auto* gpu_request=std::getenv("USMPROJECT_GPU");
     const auto pref=gpu_preference(gpu_request ? gpu_request : "");
     bool can_enhance=false, can_trace=false;
@@ -665,9 +700,13 @@ void VulkanViewport::State::init(HWND hwnd,bool allow_enhanced,bool safe) {
         if (const auto index=presentation_family(candidate,surface)) {
             physical = candidate;
             family = *index;
+#ifdef OPENUSM_LINUX_PORT
+            avoid_exclusive = false; // [linux-port] trimmed repo headers lack EXT_full_screen_exclusive
+#else
             avoid_exclusive = devices.surface2 && std::any_of(extensions.begin(),extensions.end(),[](const auto& e) {
                 return std::strcmp(e.extensionName,VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;
             });
+#endif
             depth_format=VK_FORMAT_UNDEFINED;
             has_stencil=false;
             last=open_adapter(devices.details[entry.index],devices.api_version,allow_enhanced,can_enhance,can_trace);
@@ -725,6 +764,7 @@ void VulkanViewport::State::init(HWND hwnd,bool allow_enhanced,bool safe) {
     check(vkCreateSemaphore(device,&semaphore_info,nullptr,&acquired),"Create acquire semaphore");
     auto sampler_info = info<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_LINEAR;
+    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; sampler_info.maxLod = VK_LOD_CLAMP_NONE; // [linux-port] trilinear (was NEAREST-clamped by zero-init)
     sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device,&sampler_info,nullptr,&sampler),"Create material sampler");
     sampler_info.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR; sampler_info.maxLod=VK_LOD_CLAMP_NONE; // MODS: private sampler
@@ -1260,9 +1300,11 @@ bool VulkanViewport::State::resize(std::uint32_t width, std::uint32_t height) {
         !immediate_active?"FIFO":mailbox?"MAILBOX":"IMMEDIATE",popup,
         (create.imageUsage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)!=0,surface_extent.width,surface_extent.height);
     create.clipped = VK_FALSE;  // keep pixels covered by other desktop windows
+#ifndef OPENUSM_LINUX_PORT // [linux-port] extension absent from trimmed headers
     auto fullscreen = info<VkSurfaceFullScreenExclusiveInfoEXT>(VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
     fullscreen.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
     if (avoid_exclusive) create.pNext = &fullscreen;
+#endif
     check(vkCreateSwapchainKHR(device,&create,nullptr,&swapchain),"Create Vulkan swapchain");
     if (std::getenv("OPENUSM_TEST_FOCUS"))
         std::printf("VULKAN_PRESENT_POLICY clipped=%d transfer_src=%d nonexclusive=%d scaled=%d\n",
@@ -1539,7 +1581,7 @@ void VulkanViewport::State::describe_texture(Image& image) {
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &texture_layout;
     check(vkAllocateDescriptorSets(device,&allocation,&image.descriptor),"Allocate texture descriptor");
-    const VkDescriptorImageInfo sampled{sampler,image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo sampled{image.mods_levels>1 ? mods_sampler : sampler,image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}; // [linux-port] was always nearest-mip sampler
     auto write = info<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     write.dstSet = image.descriptor;
     write.descriptorCount = 1;
@@ -1743,7 +1785,7 @@ void VulkanViewport::State::set_scene(const std::vector<std::uint32_t>& geometry
     for (std::size_t i = 0; i < images.size(); ++i)
         if (!textures[i+1].handle && images[i].pixels && !images[i].pixels->rgba.empty()) {
             prepare(i+1,*images[i].pixels);
-            if (images[i].mipmapped) textures[i+1].mods_levels=scene_mip_levels(filtered_mipmaps,texture_sizes[i+1]);
+            textures[i+1].mods_levels=scene_mip_levels(filtered_mipmaps,texture_sizes[i+1]); // [linux-port] retail chains too (upstream building-only rule kept via filtered_mipmaps)
             ++sent;
         }
     const auto staged = Clock::now();
@@ -2105,7 +2147,7 @@ bool VulkanViewport::State::render(const Frame& frame, Capture* capture) {
         vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
                            0,sizeof(material),&material);
         if (item.scenery != bound_scenery) {
-            const auto* far_one = item.scenery ? frame.scenery.at(item.scenery-1) : nullptr;
+            const auto* far_one = item.scenery ? static_cast<VulkanScenery*>(frame.scenery.at(item.scenery-1)) : nullptr; // [linux-port]
             vkCmdBindVertexBuffers(command,0,1,far_one ? &far_one->buffer.handle : &vertices.handle,&offset);
             vkCmdBindIndexBuffer(command,far_one ? far_one->buffer.handle : indices.handle,far_one ? far_one->indices : 0,VK_INDEX_TYPE_UINT32);
             bound_scenery = item.scenery;
@@ -2113,22 +2155,19 @@ bool VulkanViewport::State::render(const Frame& frame, Capture* capture) {
         if (item.indexed) vkCmdDrawIndexed(command,item.count,1,item.first,0,0);
         else vkCmdDraw(command,item.count,1,item.first,0);
     };
-    // City LOD (city_lod::render 0x540380) is its own scene with its own
-    // projection: it is drawn after the sky, then depth is cleared so the
-    // world draws over it with its own depth range.
+    // City LOD (city_lod::render 0x540380) draws after the sky.
+    // [linux-port] Background and world share one projection and one
+    // depth buffer (the assembly sets background_camera to the world
+    // view): the far city depth-tests against the resident city and
+    // vice versa. No depth clear separates them -- a clear made every
+    // world fragment win over every background fragment, slicing
+    // world planes through background structures.
     const auto draw_background = [&](const VkRect2D& clip, std::size_t region, const Matrix& view) {
-        bool any = false;
+        (void)clip;
         for (const auto& item : frame.draws) {
             if (!item.background || item.camera_region != region) continue;
             draw(item,view);
-            any = true;
         }
-        if (!any) return;
-        VkClearAttachment depth_clear{};
-        depth_clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        depth_clear.clearValue.depthStencil.depth = 0;
-        const VkClearRect area{clip,0,1};
-        vkCmdClearAttachments(command,1,&depth_clear,1,&area);
     };
     bool marked_stencil = false;  // by the actors with a second outline
     // Building shadows (0x53D5E0): count the volumes in the stencil, then lay
@@ -2583,8 +2622,8 @@ VulkanViewport::~VulkanViewport() = default;
 
 void VulkanViewport::set_scene(const std::vector<std::uint32_t>& indices,
                                const std::vector<SceneImage>& textures,
-                               std::shared_ptr<Geometry> prepared, std::size_t vertex_count) {
-    state_->set_scene(indices,textures,prepared.get(),vertex_count);
+                               Viewport::Geometry* prepared, std::size_t vertex_count) {
+    state_->set_scene(indices,textures,static_cast<VulkanViewport::Geometry*>(prepared),vertex_count);
 }
 
 VulkanViewport::AdapterInfo VulkanViewport::adapter_info() const { return state_->adapter; }
@@ -2602,7 +2641,7 @@ bool VulkanViewport::upload_ahead(const std::vector<SceneImage>& textures, std::
     return state_->upload_ahead(textures,budget,max_images);
 }
 
-std::shared_ptr<VulkanViewport::Geometry> VulkanViewport::prepare_geometry(
+std::shared_ptr<Viewport::Geometry> VulkanViewport::prepare_geometry(
     const std::vector<Vertex>& vertices, const std::vector<std::uint32_t>& indices,
     std::size_t extra_vertices, std::size_t extra_indices) {
     auto result = std::make_shared<Geometry>(*state_);

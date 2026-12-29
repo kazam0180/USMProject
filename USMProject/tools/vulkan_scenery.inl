@@ -33,11 +33,11 @@ struct SceneryTexture {
     std::uint64_t key = 0;
 };
 
-struct Scenery {
-    explicit Scenery(VulkanViewport::State& state) : owner(state) {}
-    ~Scenery() { owner.retire({buffer,accel_storage,{},0,accel}); }
-    Scenery(const Scenery&) = delete;
-    Scenery& operator=(const Scenery&) = delete;
+struct VulkanScenery : Scenery {
+    explicit VulkanScenery(VulkanViewport::State& state) : owner(state) {}
+    ~VulkanScenery() { owner.retire({buffer,accel_storage,{},0,accel}); }
+    VulkanScenery(const VulkanScenery&) = delete;
+    VulkanScenery& operator=(const VulkanScenery&) = delete;
     VulkanViewport::State& owner;
     Buffer buffer;
     VkDeviceSize positions = 0, indices = 0, bytes = 0;
@@ -187,9 +187,9 @@ std::uint64_t picture_key(const format::DdsImage& image) {
 }
 }  // namespace
 
-std::shared_ptr<Scenery> VulkanViewport::State::prepare_scenery(const SceneryModel& model) {
+std::shared_ptr<VulkanScenery> VulkanViewport::State::prepare_scenery(const SceneryModel& model) {
     if (model.vertices.empty() || model.indices.empty()) return nullptr;
-    auto out = std::make_shared<Scenery>(*this);
+    auto out = std::make_shared<VulkanScenery>(*this);
     std::vector<std::vector<format::DdsImage>> fresh;  // levels of the pictures nobody had
     std::vector<std::shared_ptr<SceneryTexture>> owners;
     std::vector<std::uint64_t> keys;
@@ -390,17 +390,21 @@ void VulkanViewport::State::record_scenery_uploads() {
 
 std::shared_ptr<Scenery> VulkanViewport::prepare_scenery(const SceneryModel& model) { return state_->prepare_scenery(model); }
 void VulkanViewport::upload_scenery(const std::shared_ptr<Scenery>& item, bool paced) {
-    if (!item || item->queued) return;
-    item->paced = paced;
-    item->queued = true;
-    state_->scenery_queue.push_back(item);
+    auto mesh = std::dynamic_pointer_cast<VulkanScenery>(item);
+    if (!mesh || mesh->queued) return;
+    mesh->paced = paced;
+    mesh->queued = true;
+    state_->scenery_queue.push_back(mesh);
 }
-std::uint32_t VulkanViewport::scenery_texture(const Scenery& item, std::size_t picture) {
-    return kSceneryPicture|item.textures.at(picture)->slot;
+std::uint32_t VulkanViewport::scenery_texture(const Scenery& item, std::size_t picture) const {
+    return kSceneryPicture|static_cast<const VulkanScenery&>(item).textures.at(picture)->slot;
 }
-std::size_t VulkanViewport::scenery_bytes(const Scenery& item) { return static_cast<std::size_t>(item.bytes+item.accel_storage.size); }
+std::size_t VulkanViewport::scenery_bytes(const Scenery& item) const {
+    const auto& mesh = static_cast<const VulkanScenery&>(item);
+    return static_cast<std::size_t>(mesh.bytes+mesh.accel_storage.size);
+}
 std::size_t VulkanViewport::scenery_picture_bytes() const {
     const SceneryGuard lock(state_->scenery_mutex);
     return static_cast<std::size_t>(state_->scenery_texture_bytes);
 }
-bool VulkanViewport::scenery_resident(const Scenery& item) { return item.resident; }
+bool VulkanViewport::scenery_resident(const Scenery& item) const { return static_cast<const VulkanScenery&>(item).resident; }

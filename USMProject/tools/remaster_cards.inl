@@ -58,7 +58,7 @@
         const auto ww = static_cast<float>(std::max(1u,width)), wh = static_cast<float>(std::max(1u,height));
         cards[which].share = {x/ww,y/wh,(w > 0 ? w : static_cast<float>(image.width))/ww,(h > 0 ? h : static_cast<float>(image.height))/wh};
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_view->set_card(which,image);
+        if (render_view) render_view->set_card(which,image);
 #endif
     }
     void remaster_ask(const std::optional<openusm::remaster::Dialog>& ask) {
@@ -139,7 +139,7 @@
     // Once per presented frame: moves the cards.
     void cards_update() {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!vulkan_view) return;
+        if (!render_view) return;
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now-cards_at).count(),0.0f,0.1f);
         cards_at = now;
@@ -147,9 +147,9 @@
             for (std::size_t i = 0; i < cards.size(); ++i) {
                 cards[i].want = false;
                 cards[i].shown = 0;
-                vulkan_view->set_card_pose(i,{});
+                render_view->set_card_pose(i,{});
             }
-            vulkan_view->set_fade(0);
+            render_view->set_fade(0);
             return;
         }
         const bool still = options.hidden && !tips_test;  // pictures for tests: everything in place
@@ -202,7 +202,7 @@
             // ChaseMeter already supplies its own entrance and exit.
             if (i == kChaseCard) card.shown = card.want ? 1.0f : 0.0f;
             else card.shown = std::clamp(card.shown+(still ? (card.want ? 1.0f : -1.0f) : card.want ? dt/in : -dt/out),0.0f,1.0f);
-            openusm::render::VulkanViewport::CardPose pose;
+            openusm::render::Viewport::CardPose pose;
             const bool of_hud = i <= kTipCard;
             if (card.shown > 0 && !(of_hud && !remaster_hud_up)) {
                 const float left = 1-card.shown, ease = 1-left*left*left;
@@ -224,8 +224,8 @@
                 pose.w *= grow;
                 pose.h *= grow;
             }
-            vulkan_view->set_card_pose(i,pose);
+            render_view->set_card_pose(i,pose);
         }
-        vulkan_view->set_fade(remaster_hud_up ? remaster_fade : 0);
+        render_view->set_fade(remaster_hud_up ? remaster_fade : 0);
 #endif
     }

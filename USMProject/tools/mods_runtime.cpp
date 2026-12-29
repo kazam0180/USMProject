@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <wincodec.h>
 #include "mods_runtime.h"
+#include "../../port/linux/png_codec.h" // [linux-port] replaces WIC below
 #include "mods/mod_model.h"
 #include "mods_private_font.h"
 #include "core/file_system.h"
@@ -153,6 +154,15 @@ Image decode_image(const std::string& data,bool dds,std::size_t budget) {
     }
     if (!image_data || !ended || pos!=data.size()) throw std::runtime_error("PNG sin terminar");
 
+#ifdef OPENUSM_LINUX_PORT
+    // [linux-port] PNG via port/linux/png_codec.cpp instead of WIC.
+    std::uint32_t w=0,h=0;
+    std::vector<std::uint8_t> rgba;
+    if (!openusm::port::decode_png(reinterpret_cast<const std::uint8_t*>(data.data()),data.size(),w,h,rgba))
+        throw std::runtime_error("PNG dañado (decodificación)");
+    if (w!=big(16) || h!=big(20)) throw std::runtime_error("Se requiere un solo PNG");
+    return Image{w,h,w*4,Bytes(rgba.begin(),rgba.end())};
+#else // [linux-port] upstream WIC path
     Bytes buffer(data.begin(),data.end());
     Imaging wic;
     Handle<IWICStream> stream;
@@ -175,6 +185,7 @@ Image decode_image(const std::string& data,bool dds,std::size_t budget) {
     Image img{w,h,w*4,Bytes(std::size_t{w}*h*4)};
     ok(converted->CopyPixels(nullptr,w*4,static_cast<UINT>(img.rgba.size()),img.rgba.data()));
     return img;
+#endif
 }
 void export_image(const fs::path& root,std::uint32_t id,const Image& image) {
     const auto dir=root/"_exportado";
@@ -188,6 +199,15 @@ void export_image(const fs::path& root,std::uint32_t id,const Image& image) {
     dimensions(image.width,image.height,capacity);
     if (image.row_stride!=image.width*4u || image.rgba.size()!=image.row_stride*image.height)
         throw std::runtime_error("Imagen incompleta");
+#ifdef OPENUSM_LINUX_PORT
+    // [linux-port] PNG via port/linux/png_codec.cpp instead of WIC.
+    std::vector<std::uint8_t> png;
+    if (!openusm::port::encode_png_rgba(image.width,image.height,image.rgba.data(),image.rgba.size(),png))
+        throw std::runtime_error("Imagen incompleta");
+    std::ofstream out(file,std::ios::binary|std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(png.data()),static_cast<std::streamsize>(png.size()));
+    if (!out) throw std::runtime_error("Error de lectura o escritura PNG");
+#else // [linux-port] upstream WIC path
     Imaging wic;
     Handle<IWICStream> stream;
     Handle<IWICBitmapEncoder> encoder;
@@ -207,6 +227,7 @@ void export_image(const fs::path& root,std::uint32_t id,const Image& image) {
     ok(frame->WritePixels(image.height,static_cast<UINT>(image.row_stride),static_cast<UINT>(pixels.size()),pixels.data()));
     ok(frame->Commit());
     ok(encoder->Commit());
+#endif
 }
 std::shared_ptr<const Bundle> snapshot() {
     return gallery_view ? gallery_view : std::atomic_load(&current);

@@ -67,6 +67,9 @@
 #include "ui_language.h"
 #include "core/rigid_fit.h"
 #include "movie_win32.h"
+#ifdef OPENUSM_LINUX_PORT
+#include "../../port/linux/png_codec.h" // [linux-port] replaces WIC below
+#endif
 #if OPENUSM_REMASTER
 #include "remaster_notes.h"
 #include "remaster_sink.h"
@@ -227,6 +230,9 @@
 #include "world/hero_vitals.h"
 #ifdef OPENUSM_HAS_VULKAN
 #include "vulkan_viewport.h"
+#ifdef OPENUSM_HAS_OPENGL
+#include "opengl_viewport.h" // [linux-port] OpenGL backend
+#endif
 #include "als_gym.h"
 #include "cost_span.h"
 #endif
@@ -454,7 +460,12 @@ struct Options {
     bool demo = false, hidden = false, validate_only = false, help = false, gui_idle = false;
     bool list_gpus = false;
     bool city_test = false, city_venom = false, mission_test = false;
+#ifdef OPENUSM_LINUX_PORT
+    bool vulkan = true, benchmark = false, level_lighting = true; // [linux-port] no D3D9 on Linux
+#else
     bool vulkan = false, benchmark = false, level_lighting = true;
+#endif
+    bool opengl = false; // [linux-port] --renderer opengl (Vulkan stays the default)
     bool frustum_culling = true;
     bool decal_holes = true;  // U10: the three US_Decal3D modes through the stencil
     std::optional<unsigned> draw_far;  // "DISTANCIA DE DIBUJADO": world/draw_reach.h, kDrawFar
@@ -692,8 +703,10 @@ Options arguments() {
         else if (key == L"--renderer" && !renderer_set) {
             renderer_set = true;
             const auto& name = value();
-            if (name != L"vulkan" && name != L"d3d9") fail("--renderer takes d3d9 or vulkan");
+            if (name != L"vulkan" && name != L"d3d9" && name != L"opengl") fail("--renderer takes d3d9, vulkan or opengl");
             o.vulkan = name == L"vulkan";
+            o.opengl = name == L"opengl"; // [linux-port]
+            if (o.opengl) SetEnvironmentVariableW(L"OPENUSM_RENDERER",L"opengl"); // window flag must match the backend
         }
         else if (key == L"--benchmark" && !o.benchmark) o.benchmark = true;
         else if (key == L"--vsync" && !o.vsync) o.vsync = true;
@@ -815,9 +828,9 @@ Options arguments() {
     o.remaster_edition = o.remaster_ui || o.picture != 0;
     if (!OPENUSM_REMASTER && (o.remaster_edition || o.interfaces_test)) fail("This build only has the Original edition");
     if (o.game_menu) {
-        if (o.city_venom || o.city_test || o.benchmark || (renderer_set && !o.vulkan))
+        if (o.city_venom || o.city_test || o.benchmark || (renderer_set && !o.vulkan && !o.opengl))
             fail("--game opens the Vulkan main menu and selects its own gameplay options");
-        o.vulkan = true;
+        if (!o.opengl) o.vulkan = true; // [linux-port] --renderer opengl stays
         if (!o.remaster_chosen) o.remaster_ui = OPENUSM_REMASTER && !o.hidden;
         // A first start shows the best picture the device can draw; Options keeps the original one.
         if (OPENUSM_REMASTER && !o.hidden && !o.picture_chosen) {
@@ -874,9 +887,12 @@ Options arguments() {
     if (!o.campaign_script.empty()) {
         o.city_venom = openusm::world::find_campaign_chapter(o.campaign_script)->venom;
     }
-    if ((msaa_set || o.vsync) && !o.vulkan) fail("--msaa and --vsync require --renderer vulkan");
+    if ((msaa_set || o.vsync) && !o.vulkan && !o.opengl) fail("--msaa and --vsync require --renderer vulkan or opengl");
 #ifndef OPENUSM_HAS_VULKAN
     if (o.vulkan) fail("This build has no Vulkan backend. Configure with OPENUSM_VULKAN=ON");
+#endif
+#ifndef OPENUSM_HAS_OPENGL
+    if (o.opengl) fail("This build has no OpenGL backend"); // [linux-port]
 #endif
     if (o.validate_only && (!o.capture.empty() || o.frames != 0 || o.hidden)) {
         fail("--validate-only cannot render or capture");
@@ -2326,11 +2342,13 @@ std::wstring capture_path(const std::wstring& input) {
     }
     auto root = resolved_directory(temporary.data());
     auto parent = resolved_directory(path.parent_path().wstring());
-    while (!root.empty() && root.back() == L'\\') root.pop_back();
+    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back(); // [linux-port] separator-agnostic
     const auto prefix = root + L'\\';
+    const auto prefix_fwd = root + L'/'; // [linux-port]
     const bool same = _wcsicmp(parent.c_str(), root.c_str()) == 0;
     const bool child = parent.size() > prefix.size() &&
-                       _wcsnicmp(parent.c_str(), prefix.c_str(), prefix.size()) == 0;
+                       (_wcsnicmp(parent.c_str(), prefix.c_str(), prefix.size()) == 0 ||
+                        _wcsnicmp(parent.c_str(), prefix_fwd.c_str(), prefix_fwd.size()) == 0); // [linux-port]
     if (!same && !child) fail("Capture is restricted to Windows TEMP, outside repository/assets");
     for (auto ancestor = std::filesystem::path(parent); !ancestor.empty();) {
         if (std::filesystem::exists(ancestor / L".git") || std::filesystem::exists(ancestor / L"AGENTS.md") ||
@@ -3411,6 +3429,24 @@ private:
 
     static std::optional<HudImage> load_png(const std::filesystem::path& path, const HudImage& original,
                                             std::size_t budget) {
+#ifdef OPENUSM_LINUX_PORT
+        // [linux-port] PNG via port/linux/png_codec.cpp instead of WIC.
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path,error);
+        if (error || size > kCacheBytes) return std::nullopt;
+        std::ifstream in(path,std::ios::binary);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        if (!in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
+        std::uint32_t width = 0, height = 0;
+        std::vector<std::uint8_t> rgba;
+        if (!openusm::port::decode_png(bytes.data(),bytes.size(),width,height,rgba)) return std::nullopt;
+        if (!width || !height || width > 8192 || height > 8192 ||
+            width < original.width || height < original.height ||
+            std::uint64_t{width}*original.height != std::uint64_t{height}*original.width) return std::nullopt;
+        const std::size_t stride = std::size_t{width}*4;
+        if (height > budget/stride) return std::nullopt;
+        return HudImage{width,height,stride,std::move(rgba)};
+#else // [linux-port] upstream WIC path
         std::error_code error;
         const auto size = std::filesystem::file_size(path,error);
         if (error || size > kCacheBytes) return std::nullopt;
@@ -3445,6 +3481,7 @@ private:
         if (FAILED(converter->CopyPixels(nullptr,static_cast<UINT>(stride),
                                          static_cast<UINT>(image.rgba.size()),image.rgba.data()))) return std::nullopt;
         return image;
+#endif
     }
 
     std::filesystem::path root_;
@@ -3750,9 +3787,9 @@ struct CityStreamJob {
     std::optional<CityStaticScene> composed;
     SceneBounds bounds;
 #ifdef OPENUSM_HAS_VULKAN
-    openusm::render::VulkanViewport* viewport = nullptr;
-    std::shared_ptr<openusm::render::VulkanViewport::Geometry> geometry;
-    std::vector<openusm::render::VulkanViewport::SceneImage> images;
+    openusm::render::Viewport* viewport = nullptr;
+    std::shared_ptr<openusm::render::Viewport::Geometry> geometry;
+    std::vector<openusm::render::Viewport::SceneImage> images;
     std::unique_ptr<CityLightIndex> lighting;
     void (*index_lights)(const Scene&,CityLightIndex&,bool) = nullptr;
     bool trace_lights = false;
@@ -5445,6 +5482,7 @@ struct CityWalk {
         std::optional<std::size_t> strip;  // box batch of this strip, else a LOD mesh
         std::uint32_t per_box = 0;         // indices of one box in this batch
         Vec center{};                      // LOD mesh: nglMesh sphere centre
+        float radius = 0;                  // LOD mesh: sphere radius (frustum test)
     };
     Scene landmarks;  // U09: the placed entities of CITY_ARENA's own scene
     Scene lod_model;
@@ -5654,6 +5692,7 @@ struct CityWalk {
     std::array<std::optional<std::size_t>,2> shadow_texture_slots;
     std::size_t spawn_district = 0, active_district = 0;
     std::optional<Vec> residency_position;
+    std::optional<Vec> fly_eye_position;  // [fly-through] benchmark camera eye; residency follows it
     std::array<std::size_t,3> moving_sizes{120000,360000,1500};  // what compose_city last added to the static scene
     struct InteriorReturn { std::size_t district; Vec position; float yaw; };
     std::optional<InteriorReturn> interior_return;
@@ -7655,7 +7694,7 @@ struct Frontend {
         std::filesystem::create_directories(folder,error);
         if (error) return false;
         std::array<wchar_t,MAX_PATH> pending{};
-        if (!GetTempFileNameW(folder.c_str(),L"usm",0,pending.data())) return false;
+        if (!GetTempFileNameW(wide(folder.u8string()).c_str(),L"usm",0,pending.data())) return false; // [linux-port] wide path
         const auto target = file(slot);
         save::SaveFile data;
         data.essentials = profile.essentials;
@@ -7679,7 +7718,7 @@ struct Frontend {
         const auto tail_text = tail.str();
         data.native_tail.assign(tail_text.begin(),tail_text.end());
         const auto bytes = data.serialize();
-        std::ofstream stream(std::filesystem::path(pending.data()),std::ios::binary | std::ios::trunc);
+        std::ofstream stream(utf8(pending.data()),std::ios::binary | std::ios::trunc); // [linux-port] native path
         stream.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
         stream.close();
         // A never-saved (all-zero / unreadable) slot file is overwritten like
@@ -7687,7 +7726,7 @@ struct Frontend {
         FrontProfile existing;
         const bool overwrite = replace || !load_retail_profile(slot,existing);
         const DWORD flags = MOVEFILE_WRITE_THROUGH | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0);
-        if (stream && MoveFileExW(pending.data(),target.c_str(),flags)) {
+        if (stream && MoveFileExW(pending.data(),wide(target.u8string()).c_str(),flags)) { // [linux-port] wide path
             slot_essentials[slot] = data.essentials;
             return true;
         }
@@ -10086,6 +10125,18 @@ void dispose_in_background(T garbage) {
 
 const Vec& city_streaming_point(const CityWalk& walk) {
     if (walk.igc && walk.cut_point) return *walk.cut_point;
+    // [probe] a posed picture (OPENUSM_SHOT) streams around its own eye, so
+    // the world pass actually contains the neighbourhood being framed.
+    if (const char* text = std::getenv("OPENUSM_SHOT")) {
+        static Vec shot_point{};
+        static const char* seen = nullptr;
+        if (seen != text) {
+            seen = text;
+            float x = 0, y = 0, z = 0, yaw = 0, pitch = 0;
+            if (std::sscanf(text,"%f %f %f %f %f",&x,&y,&z,&yaw,&pitch) == 5) shot_point = {x,y,z};
+        }
+        if (seen == text) return shot_point;
+    }
     return walk.hero.model.vertices.empty() ? walk.spawn : walk.hero.body.position;
 }
 
@@ -10106,7 +10157,8 @@ void prioritize_city_districts(const CityWalk& walk, openusm::world::DistrictStr
     std::vector<std::size_t> forced{walk.active_district};
     if (walk.campaign && walk.campaign->location_ready) forced.push_back(walk.campaign->stage_district);
     forced.insert(forced.end(),walk.cut_regions.begin(),walk.cut_regions.end());  // terrain+0x80, 0x53FD30
-    const auto& at = city_streaming_point(walk);
+    const Vec fly_at = walk.fly_eye_position.value_or(city_streaming_point(walk)); // [fly-through] residency follows the eye
+    const Vec& at = walk.fly_eye_position ? fly_at : city_streaming_point(walk);
     streamer.prioritize(at,streamer.prefer_resident(openusm::world::ideal_districts(walk.districts,eligible,
         walk.active_district,at,locks_known ? walk.district_locks.max_streaming_distance() :
         openusm::world::kMaxStreamingDistance,forced),walk.districts,eligible,at,openusm::world::kResidentMargin));
@@ -10358,6 +10410,16 @@ std::pair<std::size_t,std::size_t> update_city_sectors(CityWalk& walk, TextureMo
         g_stream_cost.decode += preloaded ? 0 : decode;
         ++g_stream_cost.loads;
         populate_city_sector(sector,walk);
+        // [diag] Synchronous load path (update_city_sectors): mirror the
+        // background CITY_LOAD_BEGIN/DONE pair so every commit is paired
+        // in the log regardless of which path loaded it.
+        if (!preloaded) {
+            std::printf("CITY_LOAD_BEGIN name=%s variant=%d interior=%d sync=1\n",
+                        name.c_str(),variant,interior?1:0);
+            std::printf("CITY_LOAD_DONE name=%s variant=%d interior=%d sync=1 meshes=%zu triangles=%zu disk_ms=%.3f decode_ms=%.3f main_thread_ms=%.3f\n",
+                        name.c_str(),variant,interior?1:0,sector.meshes,sector.surface.size(),
+                        disk,decode,main_thread_ms);
+        }
         std::printf("CITY_SECTOR name=%s variant=%d meshes=%zu triangles=%zu boxes=%zu props=%zu unresolved=%zu special=%zu lights=%zu disk_ms=%.3f decode_ms=%.3f preloaded=%d main_thread_ms=%.3f\n",
                     name.c_str(), sector.variant, sector.meshes, sector.surface.size(), sector.collision_boxes,
                     sector.props, sector.unresolved_props, sector.special_props, sector.lights.size(),disk,decode,
@@ -13935,7 +13997,7 @@ CampaignView load_campaign_data(const std::filesystem::path& root, const PackIma
                         const auto path = root/(stem+".PCPACK");
                         std::error_code missing;
                         if (!std::filesystem::exists(path,missing)) continue;
-                        const auto other = read_pack_image(path);
+                        const auto other = read_pack_image(wide(path.u8string())); // [linux-port] wide path
                         std::size_t placement_bytes = 0;
                         for (const auto& row : other.directory.generic_entries) {
                             if (row.key_type != openusm::format::kPlacedEntityResource || !row.payload_size) continue;
@@ -14319,6 +14381,7 @@ void load_city_lod(CityWalk& walk, const PackImage& game, TextureMode texture_mo
         Batch batch;
         std::vector<std::uint32_t> indices;
         Vec centre;
+        float radius = 0;  // mesh sphere radius (mesh_raw_words[12])
     };
     std::vector<MeshBatch> mesh_batches;
     std::map<std::pair<std::wstring, std::size_t>, std::size_t> texture_slots;
@@ -14342,6 +14405,8 @@ void load_city_lod(CityWalk& walk, const PackImage& game, TextureMode texture_mo
         Vec centre{};
         for (std::size_t axis = 0; axis < 3; ++axis)
             std::memcpy(&centre[axis], &geometry->mesh_raw_words[8+axis], sizeof(float));
+        float mesh_radius = 0;
+        std::memcpy(&mesh_radius, &geometry->mesh_raw_words[12], sizeof(float));
         if (geometry->bounds)
             for (std::size_t axis = 0; axis < 3; ++axis)
                 centre_error = std::max(centre_error, std::abs(static_cast<double>(centre[axis]) -
@@ -14367,7 +14432,7 @@ void load_city_lod(CityWalk& walk, const PackImage& game, TextureMode texture_mo
         }
         const auto remap = [&](std::size_t& slot) { if (slot < slot_of.size()) slot = slot_of[slot]; };
         for (auto batch : part.batches) {
-            MeshBatch item{{}, {}, centre};
+            MeshBatch item{{}, {}, centre, mesh_radius};
             for (std::size_t k = batch.first; k < batch.first + batch.count; ++k)
                 item.indices.push_back(first_vertex + part.indices[k]);
             if (batch.texture_index) remap(*batch.texture_index);
@@ -14393,7 +14458,7 @@ void load_city_lod(CityWalk& walk, const PackImage& game, TextureMode texture_mo
         item.batch.count = item.indices.size();
         model.indices.insert(model.indices.end(), item.indices.begin(), item.indices.end());
         model.batches.push_back(std::move(item.batch));
-        batches.push_back({std::nullopt, 0, item.centre});
+        batches.push_back({std::nullopt, 0, item.centre, item.radius});
     }
     std::printf("CITY_LOD strips=%zu boxes=%zu meshes=%zu unresolved=%zu vertices=%zu triangles=%zu "
                 "box_textures=%zu sphere_vs_bounds=%.3f\n",
@@ -15161,8 +15226,8 @@ std::pair<Scene, CityWalk> load_city(const Options& options) {
     }
     walk.districts = std::move(districts);
     // U09: only the Vulkan renderer has the city LOD pass.
-    if (options.vulkan) load_city_lod(walk, game, options.texture_mode);
-    if (options.vulkan) load_city_landmarks(walk, options.texture_mode);
+    if (options.vulkan || options.opengl) load_city_lod(walk, game, options.texture_mode); // [linux-port]
+    if (options.vulkan || options.opengl) load_city_landmarks(walk, options.texture_mode); // [linux-port]
     place_far_city(walk);
     {
         // N17: setup_world 0x55BDCC builds region+0x50 from SIN +0x1C on a
@@ -15624,8 +15689,8 @@ std::pair<Scene, CityWalk> load_city(const Options& options) {
     // Great Escape's opening script requires its full outdoor neighborhood
     // before the first cut. Resolve it on the loading worker with the chapter.
     const bool progressive = options.background_streaming.value_or(!options.hidden) &&
-                             options.vulkan && options.igc.empty() && !walk.interior_return &&
-                             options.campaign_script != "v09_great_escape";
+                             (options.vulkan || options.opengl) && options.igc.empty() && !walk.interior_return &&
+                             options.campaign_script != "v09_great_escape"; // [linux-port]
     auto scene = compose_city(walk,update_city_sectors(walk,options.texture_mode,progressive));
     chapter_load.finish(walk);
     std::printf("CITY level=%s map=%u scene_entities=%zu districts=%zu spawn_candidates=%zu district=%s "
@@ -16154,8 +16219,8 @@ struct App {
     bool resize = false, minimized = false, dragging = false, wire = false, box = true, textured = true;
     bool device_ready = false;
 #ifdef OPENUSM_HAS_VULKAN
-    std::unique_ptr<openusm::render::VulkanViewport> vulkan_view;
-    std::shared_ptr<openusm::render::VulkanViewport::Geometry> prepared_geometry;  // of the scene to show next
+    std::unique_ptr<openusm::render::Viewport> render_view; // [linux-port] Vulkan or OpenGL backend
+    std::shared_ptr<openusm::render::Viewport::Geometry> prepared_geometry;  // of the scene to show next
     std::unique_ptr<CityLightIndex> prepared_lights;
     bool vulkan_scene_dirty = true;
     bool covered_staged = false;
@@ -16213,7 +16278,7 @@ struct App {
         }
         prepared_geometry.reset();
         release_scenery();
-        vulkan_view.reset();
+        render_view.reset();
 #endif
         textures.clear();
     }
@@ -16238,14 +16303,14 @@ struct App {
         return p;
     }
     void title() const {
-        const auto backend = options.vulkan ? L"Vulkan" : L"D3D9";
+        const auto backend = options.opengl ? L"OpenGL" : options.vulkan ? L"Vulkan" : L"D3D9"; // [linux-port]
         if (frontend && !frontend->in_game) {
-            SetWindowTextW(window,L"Ultimate Spider-Man | USMProject | Vulkan");
+            SetWindowTextW(window,(std::wstring(L"Ultimate Spider-Man | USMProject | ")+backend).c_str());
             return;
         }
         if (city) {
             const auto lights = options.level_lighting ? L" | L: lights on" : L" | L: lights off";
-            const auto graphics = options.vulkan ? L" | F10: gráficos" : L"";
+            const auto graphics = (options.vulkan || options.opengl) ? L" | F10: gráficos" : L""; // [linux-port]
             if (city->campaign) {
                 SetWindowTextW(window,(L"USMProject | "+wide(city->campaign->chapter->title)+L" | "+backend).c_str());
                 return;
@@ -16266,21 +16331,21 @@ struct App {
             SetWindowTextW(window, text.c_str());
             return;
         }
-        const auto texture_count = options.vulkan ? static_cast<std::ptrdiff_t>(scene.textures.size()) :
+        const auto texture_count = (options.vulkan || options.opengl) ? static_cast<std::ptrdiff_t>(scene.textures.size()) : // [linux-port]
             std::count_if(textures.begin(),textures.end(),[](const auto& item) { return item.get(); });
         const bool any_tex = textured && texture_count > 0;
         std::wstring text = std::wstring(L"USMProject / ") + backend + L" / " + scene.label +
-                            (wire && !options.vulkan ? L" / WIRE" : L" / SOLID") +
+                            (wire && !options.vulkan && !options.opengl ? L" / WIRE" : L" / SOLID") + // [linux-port]
                             (any_tex ? (L" / textured x" + std::to_wstring(texture_count))
                                      : L" / GRAY");
-        const bool shader_support = options.vulkan || person_shaders.available();
+        const bool shader_support = options.vulkan || options.opengl || person_shaders.available(); // [linux-port]
         const bool active = options.shaders && shader_support;
         const auto shader_batches = std::count_if(scene.batches.begin(), scene.batches.end(),
             [&](const Batch& batch) { return visible(batch) && batch.person && batch.diffuse_slot() && batch.person->ready(); });
         if (any_tex) text += active && shader_batches > 0
             ? L" / shaders " + std::to_wstring(shader_batches) : L" / raw";
         if (scene.animation) text += L" / " + wide(scene.animation->clip_name);
-        text += options.vulkan ? L" | drag: orbit, wheel: zoom, T/S/R, Esc" :
+        text += (options.vulkan || options.opengl) ? L" | drag: orbit, wheel: zoom, T/S/R, Esc" : // [linux-port]
                                  L" | drag: orbit, wheel: zoom, W/B/T/S/R, Esc";
         SetWindowTextW(window, text.c_str());
         CheckMenuItem(GetMenu(window), IDM_CHARACTER_SHADERS,
@@ -16507,8 +16572,8 @@ struct App {
         ++overlay_uploads;
         hud_without_overlay = false;
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) {
-            vulkan_view->set_overlay(image);
+        if (render_view) {
+            render_view->set_overlay(image);
             remaster_hud_up = false;  // the HUD says so again after its own
             overlay_fit = remaster() ? OverlayFit::Window : front_overlay() ? OverlayFit::Front : OverlayFit::Hud;
             return;
@@ -17994,12 +18059,13 @@ struct App {
             stream_rooms();
             return;
         }
-        const auto& at = city_streaming_point(walk);
+        const Vec fly_at = walk.fly_eye_position.value_or(city_streaming_point(walk));
+        const Vec& at = walk.fly_eye_position ? fly_at : city_streaming_point(walk);
         const bool moved = exterior && walk.streamer.ranking_due(at);
         if (walk.streaming_refresh || !exterior || !streams_in_background()) {
             if (walk.streaming_refresh || (!exterior && walk.active_district != active_before) || moved ||
                 !walk.sectors.count(walk.active_district))
-                load_now(exterior && walk.roam && !walk.campaign && streams_in_background() && options.vulkan);
+                load_now(exterior && walk.roam && !walk.campaign && streams_in_background() && (options.vulkan || options.opengl)); // [linux-port]
             return;
         }
         if (walk.stream_job.job && walk.stream_job.job->finished.load(std::memory_order_acquire) &&
@@ -18175,8 +18241,8 @@ struct App {
         }
         job->texture_mode = options.texture_mode;
 #ifdef OPENUSM_HAS_VULKAN
-        job->viewport = vulkan_view.get();
-        job->textures_ready = !vulkan_view;
+        job->viewport = render_view.get();
+        job->textures_ready = !render_view;
 #if OPENUSM_REMASTER
         if (picture_level()) {
             job->index_lights = &App::prepare_city_lights;
@@ -18187,6 +18253,9 @@ struct App {
         job->textures_ready = true;
 #endif
         walk.stream_job.job = walk.stream_guard.job = job;
+        if (district)
+            std::printf("CITY_LOAD_BEGIN name=%s variant=%d interior=%d removed=%zu\n",
+                        job->name.c_str(),job->variant,job->interior?1:0,job->removed.size());
         job->work = CreateThreadpoolWork(&CityStreamJob::callback,job.get(),nullptr);
         if (job->work) SubmitThreadpoolWork(job->work);
         else job->run();
@@ -18200,6 +18269,8 @@ struct App {
         job->wait();
         if (job->error) std::rethrow_exception(job->error);
         if (job->cancelled) {  // 0x51EEB0; advance() emptied its slot
+            if (job->district)
+                std::printf("CITY_LOAD_CANCELLED name=%s variant=%d\n",job->name.c_str(),job->variant);
 #ifdef OPENUSM_HAS_VULKAN
             job->geometry.reset();
 #endif
@@ -18226,7 +18297,7 @@ struct App {
         g_stream_cost.evictions += retired.size();
         auto next = compose_city(walk,{job->district ? 1 : 0,retired.size()},std::move(job->composed));
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) {
+        if (render_view) {
             dispose_in_background(std::move(scene));
             scene = Scene();
         }
@@ -18243,6 +18314,9 @@ struct App {
 #endif
         if (job->district) {
             const auto& sector = walk.sectors.at(*job->district);
+            std::printf("CITY_LOAD_DONE name=%s variant=%d interior=%d meshes=%zu triangles=%zu disk_ms=%.3f decode_ms=%.3f compose_ms=%.3f main_thread_ms=%.3f\n",
+                        job->name.c_str(),job->variant,job->interior?1:0,sector.meshes,sector.surface.size(),
+                        job->disk_ms,job->decode_ms,job->compose_ms,ms_since(started));
             std::printf("CITY_SECTOR name=%s meshes=%zu triangles=%zu boxes=%zu props=%zu unresolved=%zu special=%zu lights=%zu disk_ms=%.3f decode_ms=%.3f compose_ms=%.3f background=1 main_thread_ms=%.3f\n",
                         walk.districts[*job->district].name.c_str(),sector.meshes,sector.surface.size(),sector.collision_boxes,
                         sector.props,sector.unresolved_props,sector.special_props,sector.lights.size(),job->disk_ms,
@@ -18287,7 +18361,7 @@ struct App {
             city->static_mark.reused = false;
 #ifdef OPENUSM_HAS_VULKAN
             // The D3D9 path reads the old scene's textures again below.
-            city->static_mark.live = vulkan_view && !device_ready ? &scene : nullptr;
+            city->static_mark.live = render_view && !device_ready ? &scene : nullptr;
 #endif
         }
         bounds_stale = true;
@@ -18343,6 +18417,7 @@ struct App {
         scene = std::move(next);
         if (next_options) {
             next_options->vulkan = options.vulkan;
+            next_options->opengl = options.opengl; // [linux-port]
             actor_jobs.clear();  // they read the options
             options = std::move(*next_options);
         }
@@ -18376,7 +18451,7 @@ struct App {
         // client area. Keep the last presented frame, including scaled output.
         if (prior_window == window_size && prior_width == width && prior_height == height) return;
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_view->window_changed();
+        if (render_view) render_view->window_changed();
 #endif
         resize = true;
         if (frontend && frontend->page == FrontPage::Graphics) frontend->dirty = true;
@@ -18495,6 +18570,7 @@ struct App {
             return false;
         }
         if (frontend) frontend->dirty = true;
+        layout_window();  // [linux-port] the shim queues WM_SIZE; the client rect already moved
         return window_size[0] == static_cast<UINT>(client_width) && window_size[1] == static_cast<UINT>(client_height);
     }
     bool borderless_window() const {
@@ -18543,26 +18619,32 @@ struct App {
     void initialize() {
         load_bindings();
 #ifdef OPENUSM_HAS_VULKAN
-        if (options.vulkan) {
+        if (options.vulkan || options.opengl) { // [linux-port] shared modern viewport path
+#ifdef OPENUSM_HAS_OPENGL
+            if (options.opengl) render_view = std::make_unique<openusm::render::OpenGLViewport>(panel.viewport ? panel.viewport : window);
+            else
+#endif
+            {
             const bool safe=std::getenv("USMPROJECT_SAFE_GRAPHICS")!=nullptr;
-            vulkan_view = std::make_unique<openusm::render::VulkanViewport>(panel.viewport ? panel.viewport : window,
+            render_view = std::make_unique<openusm::render::VulkanViewport>(panel.viewport ? panel.viewport : window,
                 options.remaster_edition && !safe,safe);
-            vulkan_view->set_graphics(options.msaa,options.vsync);
-            if (!options.hidden && (frontend || city)) {
+            }
+            render_view->set_graphics(options.msaa,options.vsync);
+            if (!options.opengl && !options.hidden && (frontend || city)) { // [linux-port] prepare_surface is Vulkan-only
                 const auto start = std::chrono::steady_clock::now();
-                vulkan_view->set_hdr(options.picture_hdr && picture_level());
-                const bool ready = vulkan_view->prepare_surface(width,height);
+                render_view->set_hdr(options.picture_hdr && picture_level());
+                const bool ready = static_cast<openusm::render::VulkanViewport*>(render_view.get())->prepare_surface(width,height);
                 std::printf("VULKAN_SURFACE_LOAD ready=%d ms=%.3f\n",ready,ms_since(start));
             }
             if (frontend) {
                 // The overlay needs the Vulkan descriptor pool before a mission is loaded.
-                vulkan_view->set_scene({},{});
+                render_view->set_scene({},{});
                 vulkan_scene_dirty = false;
                 title();
                 return;
             }
             warm_campaign_ui();
-            if (city && city->chapter_preview) vulkan_view->set_scene({},{});
+            if (city && city->chapter_preview) render_view->set_scene({},{});
             Scene current = std::move(scene);
             apply_scene(std::move(current));
             return;
@@ -18623,6 +18705,164 @@ struct App {
                                        atmosphere::kFarPlane;
     }
     std::optional<std::array<Vec,2>> probe_camera;  // --city-shots: eye and direction
+    // [fly-through] Frontend-benchmark gameplay camera: a stadium circuit
+    // (two straights + semicircular U-turns) over the district union,
+    // driven through probe_camera so the retail rig, hero and simulation
+    // are untouched. city_streaming_point() follows the eye while flying.
+    struct FlyThrough {
+        Vec centre{};            // circuit centre (XZ) at flight height
+        float half_x = 0, half_z = 0, radius = 0;
+        float dist = 0;          // metres along the circuit
+        bool active = false;
+        bool turned_east = false, turned_west = false; // one log line per end
+        std::size_t frame = 0;                          // FLY_POS cadence
+        std::optional<std::size_t> last_district;       // FLY_DISTRICT log dedupe
+        // [fly] Vertical bob: descend bob_depth below the circuit height
+        // and return, once per bob_period metres of circuit. The height
+        // never exceeds the circuit height (pos[1] starts there and only
+        // subtracts). Set in fly_begin, applied in fly_step.
+        float bob_depth = 0, bob_period = 1200.0f;
+    } fly;
+    float fly_speed() const {  // m/s; OPENUSM_FLY_SPEED overrides
+        static const float speed = [] {
+            const char* v = std::getenv("OPENUSM_FLY_SPEED");
+            if (!v) return 60.0f;
+            const float parsed = std::strtof(v, nullptr);
+            return parsed > 0 ? parsed : 60.0f;
+        }();
+        return speed;
+    }
+    // Point on the stadium at arc distance d; heading returned in `ahead`.
+    void fly_point(float d, Vec& pos, Vec& ahead) const {
+        const float sx = fly.half_x, r = fly.radius;
+        const float straight = 2.0f*sx, arc = 3.14159265f*r, total = 2*straight + 2*arc;
+        d = std::fmod(d, total);
+        if (d < 0) d += total;
+        const auto circle = [&](float cx, float cz, float a, Vec& p, Vec& a2) {
+            p = {cx + r*std::sin(a), fly.centre[1], cz + r*std::cos(a)};
+            a2 = {std::cos(a), 0, -std::sin(a)};
+        };
+        if (d < straight) {           // south straight, west -> east
+            pos = {fly.centre[0]-sx+d, fly.centre[1], fly.centre[2]+r};
+            ahead = {1,0,0};
+        } else if (d < straight+arc) { // east U-turn
+            circle(fly.centre[0]+sx, fly.centre[2], 3.14159265f/2 - (d-straight)/r, pos, ahead);
+        } else if (d < 2*straight+arc) { // north straight, east -> west
+            const float t = d-straight-arc;
+            pos = {fly.centre[0]+sx-t, fly.centre[1], fly.centre[2]-r};
+            ahead = {-1,0,0};
+        } else {                      // west U-turn
+            circle(fly.centre[0]-sx, fly.centre[2], -3.14159265f/2 - (d-2*straight-arc)/r, pos, ahead);
+        }
+    }
+    // One benchmark frame of flight. Returns false when not flying.
+    bool fly_step(float dt) {
+        if (!fly.active || !city) return false;
+        fly.dist += fly_speed()*std::max(dt, 0.0f);
+        Vec pos{}, ahead{};
+        fly_point(fly.dist, pos, ahead);
+        // [fly] Down-and-up bob: sinusoidal descent from the circuit
+        // height back to it every bob_period metres, never above it.
+        // At the bottom the streets are inside the detail distance, so
+        // resident sectors and scenery shells visibly promote; at the
+        // top they fall back to LOD. pos[1] is only ever lowered here.
+        if (fly.bob_depth > 0) {
+            const float phase = 6.2831853f*fly.dist/fly.bob_period;
+            pos[1] -= fly.bob_depth*(0.5f-0.5f*std::cos(phase));
+        }
+        const float half_x = fly.half_x, r = fly.radius;
+        const float straight = 2.0f*half_x, arc = 3.14159265f*r, total = 2*straight + 2*arc;
+        float d = std::fmod(fly.dist, total);
+        if (d < 0) d += total;
+        if (d >= straight && d < straight+arc && !fly.turned_east) {
+            fly.turned_east = true;
+            std::printf("FLY_UTURN end=east at=%.1f,%.1f,%.1f\n",
+                        static_cast<double>(pos[0]),static_cast<double>(pos[1]),static_cast<double>(pos[2]));
+        }
+        if (d >= 2*straight+arc && d < total && !fly.turned_west) {
+            fly.turned_west = true;
+            std::printf("FLY_UTURN end=west at=%.1f,%.1f,%.1f\n",
+                        static_cast<double>(pos[0]),static_cast<double>(pos[1]),static_cast<double>(pos[2]));
+        }
+        // Aim ahead and slightly down: look 40 m along the path, drop 6 m.
+        const Vec aim{pos[0]+ahead[0]*40.0f, pos[1]-6.0f, pos[2]+ahead[2]*40.0f};
+        probe_camera = std::array<Vec,2>{pos, Vec{aim[0]-pos[0],aim[1]-pos[1],aim[2]-pos[2]}};
+        city->fly_eye_position = pos;
+        city->residency_position = pos;
+        if ((fly.frame++ % 60) == 0)
+            std::printf("FLY_POS dist=%.1f at=%.1f,%.1f,%.1f ahead=%.2f,%.2f,%.2f\n",
+                        static_cast<double>(fly.dist),
+                        static_cast<double>(pos[0]),static_cast<double>(pos[1]),static_cast<double>(pos[2]),
+                        static_cast<double>(ahead[0]),static_cast<double>(ahead[1]),static_cast<double>(ahead[2]));
+        {
+            auto planar = pos;
+            for (std::size_t i = 0; i < city->districts.size(); ++i) {
+                const auto& district = city->districts[i];
+                if (district.name.size() != 2 || (district.name[0] >= 'T')) continue;
+                planar[1] = district.center[1];
+                if (district.contains(planar)) {
+                    city->active_district = i;
+                    if (!fly.last_district || *fly.last_district != i) {
+                        fly.last_district = i;
+                        std::printf("FLY_DISTRICT name=%s at=%.1f,%.1f,%.1f\n",
+                                    district.name.c_str(),
+                                    static_cast<double>(pos[0]),static_cast<double>(pos[1]),static_cast<double>(pos[2]));
+                    }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    void fly_begin() {
+        if (!city || city->districts.empty()) return;
+        float min_x = FLT_MAX, max_x = -FLT_MAX, min_z = FLT_MAX, max_z = -FLT_MAX;
+        for (const auto& d : city->districts) {
+            // Rows T/U are stage sets past the island (city_scenery_view.inl
+            // stage_set), not city: including them stretches the circuit
+            // kilometres into the sea. Interiors (*_INT_*) sit inside their
+            // host district; the circuit is over exterior districts only.
+            if (d.name.size() == 2 && d.name[0] >= 'T') continue;
+            if (d.name.size() > 2) continue;
+            // OBB half axes carry length along each axis (contains() dots
+            // relative with the axis itself), so the projected extent on a
+            // world axis is the sum of |axis[k]| over the three axes.
+            float ex = 0, ez = 0;
+            for (const auto& axis : d.half_axes) { ex += std::abs(axis[0]); ez += std::abs(axis[2]); }
+            min_x = std::min(min_x, d.center[0]-ex); max_x = std::max(max_x, d.center[0]+ex);
+            min_z = std::min(min_z, d.center[2]-ez); max_z = std::max(max_z, d.center[2]+ez);
+        }
+        const Vec hero = city->hero.body.position;
+        const float margin = 60.0f;
+        fly.half_x = std::max(50.0f, (max_x-min_x)*0.5f - margin);
+        fly.half_z = std::max(50.0f, (max_z-min_z)*0.5f - margin);
+        fly.radius = std::max(30.0f, std::min(fly.half_z, 400.0f));
+        fly.centre = {(min_x+max_x)*0.5f, std::max(hero[1]+60.0f, 120.0f), (min_z+max_z)*0.5f};
+        fly.bob_depth = std::min(70.0f,std::max(0.0f,fly.centre[1]-30.0f));
+        fly.bob_period = 1200.0f;
+        // Start mid-straight so a short benchmark still crosses districts
+        // and reaches a U-turn: 1/4 of the way along the south straight.
+        fly.dist = fly.half_x;
+        fly.turned_east = fly.turned_west = false;
+        fly.last_district.reset();
+        fly.active = true;
+        Vec pos{}, ahead{};
+        fly_point(0, pos, ahead);
+        std::printf("FLY_BEGIN centre=%.1f,%.1f,%.1f half_x=%.1f radius=%.1f speed=%.1f start=%.1f,%.1f,%.1f bob_depth=%.1f bob_period=%.1f\n",
+                    static_cast<double>(fly.centre[0]),static_cast<double>(fly.centre[1]),static_cast<double>(fly.centre[2]),
+                    static_cast<double>(fly.half_x),static_cast<double>(fly.radius),
+                    static_cast<double>(fly_speed()),
+                    static_cast<double>(pos[0]),static_cast<double>(pos[1]),static_cast<double>(pos[2]),
+                    static_cast<double>(fly.bob_depth),static_cast<double>(fly.bob_period));
+    }
+    void fly_end() {
+        fly.active = false;
+        probe_camera.reset();
+        if (city) {
+            city->fly_eye_position.reset();
+            city->residency_position = city_streaming_point(*city);
+        }
+    }
     std::size_t debris_drawn = 0;  // U20: batches of loose pieces in the last frame
     // OPENUSM_SHOT="x y z yaw pitch" (metres, radians).
     static std::optional<std::array<float,5>> picture_shot() {
@@ -18864,11 +19104,28 @@ struct App {
     }
     // Mouse look takes the pointer while the hero is under control.
     bool mouse_captured = false;
+    // A grab dropped by the OS (alt-tab, WM taking the pointer back)
+    // must not re-arm on its own: the user has to click back in. This
+    // records that a click should re-grab, and is cleared by every
+    // release path so no stale pending grab survives.
+    bool mouse_regrab_pending = false;
     void release_play_cursor() {
+        mouse_regrab_pending = false;
         if (!mouse_captured) return;
         mouse_captured = false;
+        const RAWINPUTDEVICE mouse{1,2,RIDEV_REMOVE,window};
+        RegisterRawInputDevices(&mouse,1,sizeof mouse);
         ClipCursor(nullptr);
         ShowCursor(TRUE);
+    }
+    // Pointer left the window while hidden+confined (or the OS dropped
+    // the grab): show and free it immediately, and remember that a
+    // click back inside should re-grab. Without this the pointer could
+    // sit hidden outside the window with the camera unreachable.
+    void leave_play_cursor() {
+        const bool was = mouse_captured;
+        release_play_cursor();
+        mouse_regrab_pending = was;
     }
     void leave_game_window() {
         if (!city && !frontend && !mouse_captured) return;
@@ -18893,11 +19150,15 @@ struct App {
         }
         if (!playing) return release_play_cursor();
         if (mouse_captured) return;
+        // Dropped grab: do not re-hide until the user clicks back in
+        // (note_mouse_click re-arms by clearing mouse_regrab_pending).
+        if (mouse_regrab_pending) return;
         mouse_captured = true;
         ShowCursor(FALSE);
         const RAWINPUTDEVICE mouse{1,2,0,window};
         RegisterRawInputDevices(&mouse,1,sizeof mouse);
     }
+    void note_mouse_click() { mouse_regrab_pending = false; }
     void mouse_moved(HRAWINPUT handle) {
         RAWINPUT input{};
         UINT size = sizeof input;
@@ -19002,16 +19263,16 @@ struct App {
         const float near_z = city ? 0.08f : 0.01f*focus_scale;
         projection._11 = f / (static_cast<float>(width) / static_cast<float>(height));
         projection._22 = f;
-        projection._33 = options.vulkan ? -near_z / (far_z - near_z) : far_z / (far_z - near_z);
+        projection._33 = (options.vulkan || options.opengl) ? -near_z / (far_z - near_z) : far_z / (far_z - near_z); // [linux-port] reversed-Z shared with OpenGL
         projection._34 = 1;
-        projection._43 = (options.vulkan ? near_z : -near_z) * far_z / (far_z - near_z);
+        projection._43 = ((options.vulkan || options.opengl) ? near_z : -near_z) * far_z / (far_z - near_z); // [linux-port]
     }
     // The camera projection with the far-entity scene's far plane, 12000
     // (0x54E30F -> 0x5400B0 writes 0x921E2C; the near plane 0x921E28 is kept).
     D3DMATRIX far_entity_projection() const {
         auto result = projection;
         const float far_z = openusm::world::sky_ocean::kFarEntityFarPlane;
-        if (options.vulkan) {
+        if (options.vulkan || options.opengl) { // [linux-port]
             // _33 = -n/(f-n), _43 = n*f/(f-n)  =>  n = _43/(1-_33).
             const float near_z = projection._43/(1.0f-projection._33);
             result._33 = -near_z/(far_z-near_z);
@@ -21461,7 +21722,7 @@ struct App {
         if (tube_kind(fighter) != TubeKind::None) {
             using openusm::format::PcanimTentacleFrame;
             const auto sample_tubes = [&lerp](const openusm::format::PcanimPreview& clip, float cursor) -> PcanimTentacleFrame {
-                if (clip.tentacles.empty()) return PcanimTentacleFrame{};
+                if (clip.tentacles.empty()) return PcanimTentacleFrame(); // [linux-port] GCC16-ICE workaround
                 const auto first = static_cast<std::size_t>(cursor);
                 const auto next = std::min(first+1,clip.tentacles.size()-1);
                 const auto fraction = cursor-static_cast<float>(first);
@@ -21476,7 +21737,7 @@ struct App {
                 return result;
             };
             fighter.tentacles = sample_tubes(current,sample);
-            const auto from = blend < 1 ? sample_tubes(prior,previous) : PcanimTentacleFrame{};
+            const auto from = blend < 1 ? sample_tubes(prior,previous) : PcanimTentacleFrame(); // [linux-port] see above
             for (std::size_t i = 0; i < fighter.tentacles.size(); ++i) {
                 auto& tube = fighter.tentacles[i];
                 const auto& last = from[i];
@@ -28025,14 +28286,14 @@ struct App {
         }
         case FrontPage::Graphics: {
 #ifdef OPENUSM_HAS_VULKAN
-            const auto supported = vulkan_view->supported_samples();
-            const auto samples = supported & options.msaa ? options.msaa : vulkan_view->active_samples();
+            const auto supported = render_view->supported_samples();
+            const auto samples = supported & options.msaa ? options.msaa : render_view->active_samples();
             static constexpr std::array shadow_names{"NO","SIMPLES","Y EDIFICIOS","ORIGINALES"};
             static constexpr std::array outline_names{"NO","CERCANOS","LEJANOS"};
             const auto fps = options.fps_limit ? std::to_string(options.fps_limit) : std::string("SIN L" "\xCD" "MITE");
             const auto preset = graphics_preset();
             std::vector<FrontRow> rows;
-            if (OPENUSM_REMASTER && vulkan_view->enhanced_available()) {
+            if (OPENUSM_REMASTER && render_view->enhanced_available()) {
                 rows.push_back({std::string("VERSI" "\xD3" "N (REINICIA EL JUEGO)   ")+(options.remaster_edition ? "REMASTER" : "ORIGINAL"),FrontAction::Edition});
             }
             if (options.remaster_edition) {
@@ -28040,7 +28301,7 @@ struct App {
                                       resource_settings::BackgroundFps,resource_settings::ReleaseOnMenu})
                     rows.push_back({options.resources.label(id),FrontAction::ResourceDisplay,id});
             }
-            if (options.remaster_edition && vulkan_view->enhanced_available()) {
+            if (options.remaster_edition && render_view->enhanced_available()) {
                 static constexpr std::array picture_names{"ORIGINAL","ALTA","ULTRA","TRAZADO DE RAYOS"};
                 rows.push_back({std::string("CALIDAD DEL REMASTER   ")+picture_names[picture_level()],FrontAction::Picture});
                 rows.push_back({"ESCALADO INTELIGENTE   "+(options.picture_scale >= 100 ? std::string("NO") : !options.picture_scale ? std::string("AUTOM" "\xC1" "TICO") :
@@ -28053,8 +28314,8 @@ struct App {
                 static constexpr std::array hour_names{"LA DEL JUEGO","CICLO D" "\xCD" "A Y NOCHE","D" "\xCD" "A","ATARDECER","NOCHE","LLUVIA"};
                 rows.push_back({std::string("HORA EN MODO LIBRE   ")+hour_names[std::min<std::size_t>(options.picture_time,5)],
                                 FrontAction::PictureTime,0,picture_level() != 0});
-                rows.push_back({std::string("PANTALLA HDR   ")+(!vulkan_view->hdr_available() ? "NO DISPONIBLE" : options.picture_hdr ? "S" "\xCD" : "NO"),
-                                FrontAction::PictureHdr,0,picture_level() != 0 && vulkan_view->hdr_available()});
+                rows.push_back({std::string("PANTALLA HDR   ")+(!render_view->hdr_available() ? "NO DISPONIBLE" : options.picture_hdr ? "S" "\xCD" : "NO"),
+                                FrontAction::PictureHdr,0,picture_level() != 0 && render_view->hdr_available()});
                 if (remaster()) render_stages::settings(rows,FrontAction::RenderStageOption,picture_level()!=0); // session controls
             }
             if (options.remaster_edition) {
@@ -28071,7 +28332,7 @@ struct App {
                      FrontAction::DrawDistance},
                     {std::string("EFECTOS Y LLUVIA   ")+(options.effects_detail ? "ALTOS" : "BAJOS"),FrontAction::Effects},
                     {samples == 1 ? "ANTIALIASING MSAA   "+t(239) : "ANTIALIASING MSAA   "+std::to_string(samples)+"x",FrontAction::Msaa},
-                    {"VSYNC   "+t(options.vsync || !vulkan_view->can_disable_vsync() ? 238 : 239),FrontAction::Vsync,0,vulkan_view->can_disable_vsync()},
+                    {"VSYNC   "+t(options.vsync || !render_view->can_disable_vsync() ? 238 : 239),FrontAction::Vsync,0,render_view->can_disable_vsync()},
                     {"L" "\xCD" "MITE DE FPS   "+fps,FrontAction::FpsLimit},
                     {"MOSTRAR FPS   "+t(options.show_fps ? 238 : 239),FrontAction::ShowFps},
                     {"TEXTO EN HD   "+t(options.hd_text ? 238 : 239),FrontAction::HdText},
@@ -28340,18 +28601,18 @@ struct App {
     // The covered interior-to-street transition may finish while a script
     // dialog waits for input. Install the scene before the first pause or
     // visible street frame instead of retaining both sets of textures.
-    void install_vulkan_scene() {
+    void install_vulkan_scene() { // [linux-port] shared by Vulkan and OpenGL backends
         const CostSpan scene_upload("scene_upload");
-        using openusm::render::VulkanViewport;
+        using openusm::render::Viewport; // [linux-port]
         using bench_clock = std::chrono::steady_clock;
-        std::vector<VulkanViewport::SceneImage> images;
+        std::vector<Viewport::SceneImage> images;
         images.reserve(scene.textures.size()+effect_images.size());
         const auto mipmaps=scene_material_mipmaps(scene);
         for (std::size_t i=0; i<scene.textures.size(); ++i) {
             const auto& texture=scene.textures[i];
             const auto& source = texture.source;
             auto key = city && !source.pack.empty() ?
-                std::optional<VulkanViewport::TextureKey>{{source.pack,source.row}} : std::nullopt;
+                std::optional<Viewport::TextureKey>{{source.pack,source.row}} : std::nullopt;
             const auto* pixels=mods_rows.pixels(texture); // MODS: shared resolver
             if (pixels!=texture.image.get()) key.reset(); // MODS: no stale retail GPU key
             const bool mipmapped=options.remaster_edition && mipmaps[i];
@@ -28360,7 +28621,7 @@ struct App {
         for (const auto& sprite : effect_images)
             images.push_back({mods_rows.pixels(sprite),std::nullopt,false});
         const auto uploading = bench_clock::now();
-        vulkan_view->set_scene(scene.indices,images,std::exchange(prepared_geometry,nullptr),scene.vertices.size());
+        render_view->set_scene(scene.indices,images,std::exchange(prepared_geometry,nullptr).get(),scene.vertices.size()); // [linux-port]
         g_stream_cost.upload += ms_since(uploading);
         hud_state.reset();
         ++light_scene;
@@ -28399,16 +28660,16 @@ struct App {
         }
         if (!vulkan_scene_dirty || covered_staged ||
             (!arrival && !arena && (!city->chapter_preview || city->chapter_preview->passes == 0))) return;
-        std::vector<openusm::render::VulkanViewport::SceneImage> images;
+        std::vector<openusm::render::Viewport::SceneImage> images;
         collect_city_images(images,scene,options.remaster_edition);
         const auto mb = options.remaster_edition ? options.resources[resource_settings::UploadMb] : 4u;
-        covered_staged = vulkan_view->upload_ahead(images,mb<<20,mb < 4 ? 8u*mb : 12u*mb);
+        covered_staged = render_view->upload_ahead(images,mb<<20,mb < 4 ? 8u*mb : 12u*mb);
         if (covered_staged) std::printf("CITY_COVERED_STAGED images=%zu\n",images.size());
     }
 #endif
     bool front_city_textures_ready(CityLoad& load) {
 #ifdef OPENUSM_HAS_VULKAN
-        if (!vulkan_view || !load.result || load.error ||
+        if (!render_view || !load.result || load.error ||
             (options.hidden && !options.frontend_benchmark)) return true;
         if (load.texture_batches_complete) return true;
         if (!load.texture_batches) {
@@ -28418,7 +28679,7 @@ struct App {
         }
         // The next presentation submits this batch. Even the final batch
         // must present before set_scene moves its resident images by key.
-        load.texture_batches_complete = vulkan_view->upload_ahead(*load.texture_batches,2u<<20);
+        load.texture_batches_complete = render_view->upload_ahead(*load.texture_batches,2u<<20);
         if (load.texture_batches_complete)
             std::printf("FRONT_TEXTURES_STAGED images=%zu\n",load.texture_batches->size());
         return false;
@@ -28708,8 +28969,8 @@ struct App {
         case FrontAction::Msaa:
 #ifdef OPENUSM_HAS_VULKAN
         {
-            const auto supported = vulkan_view->supported_samples();
-            auto samples = supported & options.msaa ? options.msaa : vulkan_view->active_samples();
+            const auto supported = render_view->supported_samples();
+            auto samples = supported & options.msaa ? options.msaa : render_view->active_samples();
             do { samples = direction > 0 ? (samples == 8 ? 1 : samples*2) : (samples == 1 ? 8 : samples/2); }
             while (!(supported & samples));
             options.msaa = samples;
@@ -28732,7 +28993,7 @@ struct App {
             options.resources.adjust(row.value,direction);
             break;
         case FrontAction::Picture:  // 1 high, 2 ultra, 3 ray tracing
-            options.picture = 1+cycle(std::max(picture_level(),1u)-1,vulkan_view->rays_available() ? 3 : 1,direction);
+            options.picture = 1+cycle(std::max(picture_level(),1u)-1,render_view->rays_available() ? 3 : 1,direction);
             break;
         case FrontAction::PictureHdr: options.picture_hdr = !options.picture_hdr; break;
         case FrontAction::PictureTime: options.picture_time = cycle(options.picture_time,6,direction); break;
@@ -28822,12 +29083,12 @@ struct App {
             city.reset();
             scene = {};
 #ifdef OPENUSM_HAS_VULKAN
-            if (options.remaster_edition && options.resources[resource_settings::ReleaseOnMenu] && vulkan_view) {
+            if (options.remaster_edition && options.resources[resource_settings::ReleaseOnMenu] && render_view) {
                 audio.release_preloads();
                 release_scenery();
-                vulkan_view->release_game_scene();
-            } else if (options.hidden && vulkan_view && std::getenv("OPENUSM_TEST_DROP_SCENE"))
-                vulkan_view->set_scene({},{}); // compare keeping and retiring the GPU scene
+                if (!options.opengl) static_cast<openusm::render::VulkanViewport*>(render_view.get())->release_game_scene(); // [linux-port] Vulkan-only
+            } else if (options.hidden && render_view && std::getenv("OPENUSM_TEST_DROP_SCENE"))
+                render_view->set_scene({},{}); // compare keeping and retiring the GPU scene
             // The frontend only draws an overlay. Keep the most recent GPU
             // scene until the next scene replaces it and reuses shared images.
             vulkan_scene_dirty = true;
@@ -28865,13 +29126,13 @@ struct App {
         }
 #ifdef OPENUSM_HAS_VULKAN
         if (row.action == FrontAction::Vsync || row.action == FrontAction::Msaa || row.action == FrontAction::Preset)
-            vulkan_view->set_graphics(options.msaa,options.vsync);
+            render_view->set_graphics(options.msaa,options.vsync);
         if (row.action == FrontAction::Preset || row.action == FrontAction::Shadows ||
             row.action == FrontAction::Outlines || row.action == FrontAction::Effects ||
             row.action == FrontAction::DrawDistance || row.action == FrontAction::Reach || row.action == FrontAction::Lighting || row.action == FrontAction::Shaders ||
             row.action == FrontAction::ResourceImage || row.action == FrontAction::Picture || row.action == FrontAction::PictureScale || row.action == FrontAction::PictureTime ||
             row.action == FrontAction::PictureHdr || row.action == FrontAction::RenderStageOption) // redraw
-            vulkan_view->invalidate_frozen_world();
+            render_view->invalidate_frozen_world();
 #endif
         if (front.page == FrontPage::Graphics || row.action == FrontAction::PickResolution ||
             row.action == FrontAction::Language || row.action == FrontAction::PickLanguage || row.action == FrontAction::UnlockAll ||
@@ -28899,8 +29160,8 @@ struct App {
 
     unsigned effective_msaa(unsigned samples) const {
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) {
-            const auto supported = vulkan_view->supported_samples();
+        if (render_view) {
+            const auto supported = render_view->supported_samples();
             while (samples > 1 && !(supported & samples)) samples /= 2;
         }
 #endif
@@ -29891,7 +30152,7 @@ struct App {
         audio.pause(true);
         suspend_city_input();
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_view->invalidate_frozen_world();
+        if (render_view) render_view->invalidate_frozen_world();
 #endif
         frontend->gamepad.buttons.reset();
         front_show(FrontPage::Pause);
@@ -30419,9 +30680,9 @@ struct App {
         fps_memory=performance_hud::process_memory_mib();
         if (const auto sample = gpu_sampler.take()) fps_gpu = *sample;
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view && now>=next_gpu_sample && !gpu_sampler.pending()) {
+        if (!options.opengl && render_view && now>=next_gpu_sample && !gpu_sampler.pending()) { // [linux-port] Vulkan-only sampler id
             next_gpu_sample=now+std::chrono::seconds(2);
-            if (const auto gpu=vulkan_view->nvidia_uuid()) gpu_sampler.start(*gpu);
+            if (const auto gpu=static_cast<openusm::render::VulkanViewport*>(render_view.get())->nvidia_uuid()) gpu_sampler.start(*gpu);
         }
 #endif
     }
@@ -30464,9 +30725,9 @@ struct App {
         unsigned samples=options.msaa;
         bool vsync=options.vsync;
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) {
-            samples=vulkan_view->active_samples();
-            vsync=vulkan_view->vsync_active();
+        if (render_view) {
+            samples=render_view->active_samples();
+            vsync=render_view->vsync_active();
         }
 #endif
         return {mode,mission,width,height,picture_level(),options.picture_scale,samples,options.fps_limit,
@@ -30887,6 +31148,7 @@ struct App {
         if (!set_display_size(options.benchmark_1080 ? kDisplay1080Width : kDisplay720Width,
                               options.benchmark_1080 ? kDisplay1080Height : kDisplay720Height))
             fail("Could not size the menu benchmark window");
+        std::printf("FRONT_BENCH_BUILD round=16\n"); // [fly-through]
         std::printf("FRONT_BENCH_SETUP resolution=%ux%u workers=%u vsync=%d msaa=%u visible=%d\n",width,height,
                     openusm::parallel::worker_count(),options.vsync ? 1 : 0,options.msaa,IsWindowVisible(window) != FALSE);
 #if OPENUSM_REMASTER
@@ -30966,8 +31228,8 @@ struct App {
                     if (trace && ms > 16.666) {
                         double wait = 0, record = 0, present = 0;
 #ifdef OPENUSM_HAS_VULKAN
-                        if (vulkan_view) {
-                            const auto timing = vulkan_view->last_timing();
+                        if (render_view) {
+                            const auto timing = render_view->last_timing();
                             wait = timing.wait;
                             record = timing.record;
                             present = timing.present;
@@ -30986,30 +31248,43 @@ struct App {
             report_bench(label,std::move(series));
         };
         const auto navigate = [&](std::size_t frame) { if (frame%20 == 19) front_key(VK_DOWN); };
+        // [bench] OPENUSM_BENCH_FLY_ONLY=1 skips the menu and pause
+        // sections (each `frames` long, scrolling selection every 20
+        // frames) and runs only the gameplay fly-through. At 4000
+        // frames the default path presents 16000 menu frames before
+        // FLY_BEGIN, which reads as stuck in a scrolling menu when
+        // the window is visible.
+        const bool fly_only = [] {
+            const char* e = std::getenv("OPENUSM_BENCH_FLY_ONLY");
+            return e && e[0] == '1';
+        }();
+        if (fly_only) std::printf("FRONT_BENCH_FLY_ONLY=1\n");
         front_show(FrontPage::Main);
-        const auto cold_started = clock::now();
-        if (!render({})) fail("Cannot present the first menu frame");
-        std::printf("FRONT_BENCH_COLD_MENU ms=%.3f\n",
-                    std::chrono::duration<double,std::milli>(clock::now()-cold_started).count());
+        if (!fly_only) {
+            const auto cold_started = clock::now();
+            if (!render({})) fail("Cannot present the first menu frame");
+            std::printf("FRONT_BENCH_COLD_MENU ms=%.3f\n",
+                        std::chrono::duration<double,std::milli>(clock::now()-cold_started).count());
 #if OPENUSM_REMASTER
-        // Include the real, animated city. A fast offscreen benchmark used to
-        // finish all the menu phases before its asynchronous load completed.
-        const auto backdrop_deadline = clock::now()+std::chrono::seconds(35);
-        while (menu_city_enabled() && ui_new(Part::Menus) && !remaster_world &&
-               !remaster_world_failed && clock::now() < backdrop_deadline) {
-            render({});
-            Sleep(2);
-        }
-        if (menu_city_enabled() && ui_new(Part::Menus) && !remaster_world)
-            fail("Could not load the Remaster backdrop for the menu benchmark");
+            // Include the real, animated city. A fast offscreen benchmark used to
+            // finish all the menu phases before its asynchronous load completed.
+            const auto backdrop_deadline = clock::now()+std::chrono::seconds(35);
+            while (menu_city_enabled() && ui_new(Part::Menus) && !remaster_world &&
+                   !remaster_world_failed && clock::now() < backdrop_deadline) {
+                render({});
+                Sleep(2);
+            }
+            if (menu_city_enabled() && ui_new(Part::Menus) && !remaster_world)
+                fail("Could not load the Remaster backdrop for the menu benchmark");
 #endif
-        measure("menu-main",true,navigate);
-        measure("menu-idle",false,[](std::size_t) {});
-        front_show(FrontPage::Graphics);
-        measure("menu-graphics",true,navigate);
-        front_show(FrontPage::Missions);
-        measure("menu-missions",true,navigate);
-        front_show(FrontPage::Main);
+            measure("menu-main",true,navigate);
+            measure("menu-idle",false,[](std::size_t) {});
+            front_show(FrontPage::Graphics);
+            measure("menu-graphics",true,navigate);
+            front_show(FrontPage::Missions);
+            measure("menu-missions",true,navigate);
+            front_show(FrontPage::Main);
+        }
         front_launch(std::nullopt,FrontLaunch::FreeSpiderMan);
         const auto loading_started = clock::now();
         const auto load_deadline = loading_started+std::chrono::seconds(30);
@@ -31020,9 +31295,28 @@ struct App {
         if (!frontend->in_game || !city) fail("Benchmark could not load free roam");
         std::printf("FRONT_BENCH_LOAD ms=%.3f\n",std::chrono::duration<double,std::milli>(clock::now()-loading_started).count());
         bench_sections.clear();
-        measure("gameplay",false,[](std::size_t) {});
+        // [fly-through] The gameplay section flies the city instead of
+        // sitting at spawn: districts stream around the camera and the
+        // U-turns at each map end exercise exactly the load/promote path
+        // that hitches when large buildings enter draw distance.
+        {
+            const auto saved_streaming = options.background_streaming;
+            options.background_streaming = true;  // never block on a district
+            fly_begin();
+            if (fly.active) {
+                // Fixed step per present: the benchmark renders as fast as
+                // it can, so wall-clock dt would crawl. 2 m/frame at 60 m/s
+                // nominal = 1/30 s per frame, independent of host speed.
+                measure("gameplay",true,[&](std::size_t) { fly_step(1.0f/30.0f); });
+                fly_end();
+            } else {
+                measure("gameplay",false,[](std::size_t) {});
+            }
+            options.background_streaming = saved_streaming;
+        }
         for (const auto& [name,total] : bench_sections)
             std::printf("FRONT_BENCH_SECTION %-16s mean_ms=%.3f\n",name.c_str(),total/static_cast<double>(frames));
+        if (fly_only) return;
         front_pause();
         if (frontend->page != FrontPage::Pause) fail("Benchmark could not pause free roam");
         measure("pause",true,navigate);
@@ -31066,7 +31360,7 @@ struct App {
         frame.overlay = {tl,tr,bl,tr,bl,br};
         Capture capture;
         cards_update();  // after the HUD or the menu said what they show
-        if (!vulkan_view->render(width,height,frame,capture_file.empty() ? nullptr : &capture)) return false;
+        if (!render_view->render(width,height,frame,capture_file.empty() ? nullptr : &capture)) return false;
         if (!capture_file.empty()) {
             const D3DLOCKED_RECT pixels{static_cast<INT>(capture.width*4),capture.bgra.data()};
             write_bmp(capture_file,capture.width,capture.height,pixels);
@@ -31310,10 +31604,10 @@ struct App {
 #ifdef OPENUSM_HAS_VULKAN
         const auto initial_samples = options.msaa;
         choose(FrontAction::Msaa);
-        if (!render({}) || vulkan_view->active_samples() != options.msaa)
+        if (!render({}) || render_view->active_samples() != options.msaa)
             fail("Vulkan did not apply the selected sample count");
         options.msaa = initial_samples;
-        vulkan_view->set_graphics(options.msaa,options.vsync);
+        render_view->set_graphics(options.msaa,options.vsync);
         frontend->dirty = true;
 #endif
         const auto shaders = options.shaders;
@@ -31370,7 +31664,7 @@ struct App {
         std::tie(options.shadow_detail,options.outline_detail,options.effects_detail,
                  options.fps_limit,options.show_fps,options.msaa) = saved;
 #ifdef OPENUSM_HAS_VULKAN
-        vulkan_view->set_graphics(options.msaa,options.vsync);
+        render_view->set_graphics(options.msaa,options.vsync);
 #endif
         frontend->dirty = true;
         frame(L"graphics");
@@ -31495,12 +31789,12 @@ struct App {
         frame(L"pause-keyboard");
         verify_photo_mode(capture_file);
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view->has_frozen_world(width,height)) {
+        if (render_view->has_frozen_world(width,height)) {
             frame(L"pause-cached");
-            if (vulkan_view->last_timing().draws) fail("Cached pause resubmitted the world");
-            vulkan_view->invalidate_frozen_world();
+            if (render_view->last_timing().draws) fail("Cached pause resubmitted the world");
+            render_view->invalidate_frozen_world();
             frame(L"pause-rebuilt");
-            if (!vulkan_view->last_timing().draws) fail("Invalidated pause did not rebuild the world");
+            if (!render_view->last_timing().draws) fail("Invalidated pause did not rebuild the world");
             std::puts("FRONT_PAUSE_CACHE_TEST reused=1 rebuilt=1");
         }
 #endif
@@ -31863,7 +32157,7 @@ struct App {
                     if (options.resources[row.value] != before) fail("The graphics row did not reverse");
                 }
 #ifdef OPENUSM_HAS_VULKAN
-                const bool enhanced = vulkan_view->enhanced_available();
+                const bool enhanced = render_view->enhanced_available();
                 for (std::size_t i = 0; i < rs::Count; ++i) {
                     const bool needs_effects = i == rs::AutoHeight || i == rs::VolumetricFog ||
                                                i == rs::ShadowBlur || i == rs::FullBloom;
@@ -32236,23 +32530,23 @@ struct App {
                 front_show(FrontPage::Graphics);
             return true;
         }
-        if (!vulkan_view || !city) return false;
+        if (!render_view || !city) return false;
         const auto menu = CreatePopupMenu();
         if (!menu) return true;
         enum : UINT { Msaa1 = 1, Vsync = 16, Shaders, Lighting, WindowMode, Size0 = 100 };
         const auto sizes = resolutions();
-        const auto supported = vulkan_view->supported_samples();
+        const auto supported = render_view->supported_samples();
         AppendMenuW(menu,MF_STRING | MF_GRAYED,0,L"Gráficos Vulkan");
         for (const auto samples : {1u,2u,4u,8u}) {
             const auto label = samples == 1 ? std::wstring(L"MSAA desactivado") :
                 L"MSAA "+std::to_wstring(samples)+L"x";
             AppendMenuW(menu,MF_STRING | ((supported & samples) ? MF_ENABLED : MF_GRAYED),Msaa1+samples-1,label.c_str());
         }
-        CheckMenuRadioItem(menu,Msaa1,Msaa1+7,Msaa1+vulkan_view->active_samples()-1,MF_BYCOMMAND);
+        CheckMenuRadioItem(menu,Msaa1,Msaa1+7,Msaa1+render_view->active_samples()-1,MF_BYCOMMAND);
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         const auto checkmark = [](bool checked) { return checked ? static_cast<UINT>(MF_CHECKED) : 0u; };
-        AppendMenuW(menu,MF_STRING | checkmark(vulkan_view->vsync_active()) |
-            (vulkan_view->can_disable_vsync() ? MF_ENABLED : MF_GRAYED),Vsync,L"Sincronización vertical");
+        AppendMenuW(menu,MF_STRING | checkmark(render_view->vsync_active()) |
+            (render_view->can_disable_vsync() ? MF_ENABLED : MF_GRAYED),Vsync,L"Sincronización vertical");
         AppendMenuW(menu,MF_STRING | checkmark(options.shaders),Shaders,L"Shaders originales");
         AppendMenuW(menu,MF_STRING | checkmark(options.level_lighting),Lighting,L"Iluminación del nivel");
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
@@ -32273,7 +32567,7 @@ struct App {
         city->tick = {};
         city->accumulator = 0;
         if (choice >= Msaa1 && choice < Msaa1+8) options.msaa = choice-Msaa1+1;
-        if (choice == Vsync) options.vsync = !vulkan_view->vsync_active();
+        if (choice == Vsync) options.vsync = !render_view->vsync_active();
         if (choice == Shaders) options.shaders = !options.shaders;
         if (choice == Lighting) options.level_lighting = !options.level_lighting;
         if (choice == WindowMode) set_window_mode(!borderless_window());
@@ -32281,7 +32575,7 @@ struct App {
             if (!choose_resolution(sizes[choice-Size0][0],sizes[choice-Size0][1],borderless_window()))
                 MessageBoxW(window,L"Resolución no disponible en este monitor.",L"Gráficos Vulkan",MB_OK);
         }
-        vulkan_view->set_graphics(options.msaa,options.vsync);
+        render_view->set_graphics(options.msaa,options.vsync);
         title();
         return true;
 #else
@@ -32414,7 +32708,7 @@ struct App {
             region.axes = std::array<Vec,2>{forward,Vec{0,1,0}};
             region.camera.position = shown.camera->position;
             region.camera.field_of_view = shown.panel.field_of_view;
-            region.camera.far_plane = options.vulkan ? -projection._43/projection._33 : projection._43/(1-projection._33);
+            region.camera.far_plane = (options.vulkan || options.opengl) ? -projection._43/projection._33 : projection._43/(1-projection._33); // [linux-port]
             regions.push_back(region);
         }
         return regions;
@@ -33300,7 +33594,7 @@ struct App {
         // Keep that exterior landing progressive too. Mission flushes, cuts
         // and indoor arrivals must still see every authored region at once.
         const bool street_arrival = state.pending_malor && walk.roam && !walk.campaign &&
-            options.vulkan && streams_in_background() && !walk.igc && !state.pending_cut &&
+            (options.vulkan || options.opengl) && streams_in_background() && !walk.igc && !state.pending_cut && // [linux-port]
             !state.cut_load && !state.pending_movie && !mission_movie && !walk.interior_return;
         walk.apply_script_districts(state);
         if (walk.streaming_refresh) {  // the streamer also runs under a cut
@@ -33704,7 +33998,7 @@ struct App {
 #ifdef OPENUSM_HAS_VULKAN
             // The existing city vertices, collision index, and part IDs
             // remain valid when only the cinematic cast has changed.
-            if (vulkan_view && !residency.first && !residency.second) {
+            if (render_view && !residency.first && !residency.second) {
                 appended = true;
                 // Appending cast members does not invalidate the static
                 // district prefix, even when the vertex vector grows.
@@ -34909,7 +35203,7 @@ struct App {
                         street,static_cast<double>(at[0]),static_cast<double>(at[1]),static_cast<double>(at[2]),
                         sector == walk.sectors.end() ? 0 : sector->second.scene.batches.size(),slowest,
 #ifdef OPENUSM_HAS_VULKAN
-                        vulkan_view ? vulkan_view->last_timing().draws : 0
+                        render_view ? render_view->last_timing().draws : 0
 #else
                         std::size_t{0}
 #endif
@@ -36154,7 +36448,7 @@ struct App {
             capture_fk(L"-control");
             bool mask=false;
 #ifdef OPENUSM_HAS_VULKAN
-            mask=vulkan_view && vulkan_view->stencil();
+            mask=render_view && render_view->stencil();
 #endif
             std::printf("FK_PAIR duplicates=%zu stencil=%d enabled=%d level=%d\n",walk.sectors.at(fk).duplicate_faces,
                 mask?1:0,options.decal_holes?1:0,static_cast<int>(drawn_level()));
@@ -40238,7 +40532,14 @@ struct App {
         script_box_up = up;
     }
     bool explicit_accept() const {
-        return !options.hidden || tips_test;
+        if (tips_test) return true;
+        // Benchmarks are unattended even when visible: script boxes (the
+        // swing-speed upgrade at city start) must not wait for Enter, or a
+        // visible --frontend-benchmark stalls on the popup. Returning false
+        // engages the existing auto-answer paths (free-roam boxes answer
+        // after 30 frames in update_free_roam).
+        if (options.benchmark || options.frontend_benchmark || options.play_probe_benchmark) return false;
+        return !options.hidden;
     }
     // Only stop on a readable single-button dialog. A cut can prepare a
     // dialog many frames before it unmasks the HUD.
@@ -47990,17 +48291,17 @@ struct App {
                 fail("Vulkan S01 viewport could not present after resize");
             std::puts("VULKAN_RESIZE_TEST present=1");
 #ifdef OPENUSM_HAS_VULKAN
-            const auto original_samples = vulkan_view->active_samples();
-            const auto original_vsync = vulkan_view->vsync_active();
-            const auto supported = vulkan_view->supported_samples();
+            const auto original_samples = render_view->active_samples();
+            const auto original_vsync = render_view->vsync_active();
+            const auto supported = render_view->supported_samples();
             const unsigned alternate_samples = original_samples != 1 ? 1u :
                 (supported & 4u) ? 4u : (supported & 2u) ? 2u : (supported & 8u) ? 8u : 1u;
-            vulkan_view->set_graphics(alternate_samples,true);
-            if (!render({}) || vulkan_view->active_samples() != alternate_samples || !vulkan_view->vsync_active())
+            render_view->set_graphics(alternate_samples,true);
+            if (!render({}) || render_view->active_samples() != alternate_samples || !render_view->vsync_active())
                 fail("Vulkan S01 could not apply graphics settings during gameplay");
-            vulkan_view->set_graphics(options.msaa,options.vsync);
-            if (!render({}) || vulkan_view->active_samples() != original_samples ||
-                vulkan_view->vsync_active() != original_vsync)
+            render_view->set_graphics(options.msaa,options.vsync);
+            if (!render({}) || render_view->active_samples() != original_samples ||
+                render_view->vsync_active() != original_vsync)
                 fail("Vulkan S01 could not restore the previous graphics settings");
             std::printf("VULKAN_GRAPHICS_TEST msaa_before=%u msaa_live=%u vsync_live=1 restored=1\n",
                         original_samples,alternate_samples);
@@ -49659,7 +49960,7 @@ struct App {
         bench_series->simulate.push_back(ms(started,simulated));
         bench_series->assemble.push_back(ms(simulated,assembled));
         bench_series->submit.push_back(ms(assembled,std::chrono::steady_clock::now()));
-        const auto timing = vulkan_view->last_timing();
+        const auto timing = render_view->last_timing();
         bench_series->vk_wait.push_back(timing.wait);
         bench_series->vk_upload.push_back(timing.upload);
         bench_series->vk_record.push_back(timing.record);
@@ -49677,7 +49978,7 @@ struct App {
         using namespace openusm::render;
         step_rumble();
         wipe_update();
-        vulkan_view->set_hdr(!photo_active() && options.picture_hdr && picture_level() && !options.hidden);
+        render_view->set_hdr(!photo_active() && options.picture_hdr && picture_level() && !options.hidden);
         remaster_poll_world();
         if (front_overlay() && !pause_over_world()) return render_frontend(capture_file);
         using bench_clock = std::chrono::steady_clock;
@@ -49685,7 +49986,7 @@ struct App {
         if (city && pause_over_world()) {
             // The game stays frozen behind the pause menu.
             front_poll();
-            if (photo_active()) vulkan_view->set_hdr(false);
+            if (photo_active()) render_view->set_hdr(false);
             const auto now = GetTickCount64();
 #if OPENUSM_REMASTER
             if (remaster_world && !pause_over_world()) return render_frontend(capture_file);
@@ -49701,11 +50002,11 @@ struct App {
                 // keys and animated pages cannot starve the background.
                 const bool animate_backdrop = frontend->page == FrontPage::Title || frontend->page == FrontPage::Main;
                 const bool repaint = previous_uploads != overlay_uploads && !vulkan_scene_dirty &&
-                    now < remaster_world_next+16 && vulkan_view->has_frozen_world(width,height);
+                    now < remaster_world_next+16 && render_view->has_frozen_world(width,height);
                 if (animate_backdrop && now >= remaster_world_next && !repaint) {
                     remaster_world_next = now+33;
                     remaster_step_world();
-                    vulkan_view->invalidate_frozen_world();
+                    render_view->invalidate_frozen_world();
                 }
             }
 #endif
@@ -49713,9 +50014,9 @@ struct App {
             // scheduled backdrop tick promotes it and advances the fade.
             // Do not rebuild an identical city at the rate of UI input.
             if (draw_far_level() != scenery_of.level)
-                vulkan_view->invalidate_frozen_world();
+                render_view->invalidate_frozen_world();
             if (!photo_active() && pause_over_world() && !vulkan_scene_dirty &&
-                vulkan_view->has_frozen_world(width,height)) {
+                render_view->has_frozen_world(width,height)) {
                 const auto simulated = bench_clock::now();
                 const auto size = overlay_size();
                 const float x = size[0]/static_cast<float>(width), y = size[1]/static_cast<float>(height);
@@ -49727,7 +50028,7 @@ struct App {
                 Capture capture;
                 const auto assembled = bench_clock::now();
                 cards_update();
-                if (!vulkan_view->render(width,height,frame,capture_file.empty() ? nullptr : &capture)) return false;
+                if (!render_view->render(width,height,frame,capture_file.empty() ? nullptr : &capture)) return false;
                 record_vulkan_bench(bench_started,simulated,assembled);
                 if (!capture_file.empty()) {
                     const D3DLOCKED_RECT pixels{static_cast<INT>(capture.width*4),capture.bgra.data()};
@@ -49766,7 +50067,7 @@ struct App {
             Capture capture;
             const auto short_assembled = track_short ? bench_clock::now() : bench_clock::time_point{};
             cards_update();
-            if (!vulkan_view->render(width,height,black,capture_file.empty() ? nullptr : &capture)) return false;
+            if (!render_view->render(width,height,black,capture_file.empty() ? nullptr : &capture)) return false;
             if (track_short) record_vulkan_bench(bench_started,short_simulated,short_assembled,1u);
             if (!capture_file.empty()) {
                 const D3DLOCKED_RECT pixels{static_cast<INT>(capture.width*4),capture.bgra.data()};
@@ -49792,7 +50093,7 @@ struct App {
             Capture capture;
             const auto short_assembled = track_short ? bench_clock::now() : bench_clock::time_point{};
             cards_update();
-            if (!vulkan_view->render(width,height,movie,capture_file.empty() ? nullptr : &capture)) return false;
+            if (!render_view->render(width,height,movie,capture_file.empty() ? nullptr : &capture)) return false;
             if (track_short) record_vulkan_bench(bench_started,short_simulated,short_assembled,2u);
             if (!capture_file.empty()) {
                 const D3DLOCKED_RECT pixels{static_cast<INT>(capture.width*4),capture.bgra.data()};
@@ -49826,7 +50127,7 @@ struct App {
             if (!options.remaster_edition) for (auto& image : job.images) image.mipmapped=false;
             const auto mb = options.remaster_edition ? options.resources[resource_settings::UploadMb] : 4u;
             const auto images = mb < 4 ? 8u*mb : 12u*mb;
-            job.textures_ready = vulkan_view->upload_ahead(job.images,mb<<20,images);
+            job.textures_ready = render_view->upload_ahead(job.images,mb<<20,images);
             g_stream_cost.upload += ms_since(uploading);
         }
         if (vulkan_scene_dirty) install_vulkan_scene();
@@ -49895,6 +50196,7 @@ struct App {
                 static_cast<std::uint32_t>(clip.right-clip.left),static_cast<std::uint32_t>(clip.bottom-clip.top)},piece.quad.grade});
         }
         const auto insets = regions.empty() && page_quads.empty() ? tracking_regions(width,height) : std::vector<S01CameraRegion>{};
+
         for (const auto& region : insets) {
             set_s01_region_camera(region);
             const auto as_box = [](const RECT& r) {
@@ -49957,7 +50259,11 @@ struct App {
                 draw.flags |= BuildingLight | (batch.shader_name == "usbuildingglass" ? WindowUv : 0u);
             if (city && options.shaders && batch.shader_name == "uslod" && batch.time_colors) draw.flags |= LodSteps;
             if (slot && batch.cutout) draw.flags |= AlphaTest;
-            if (city && !batch.surface.two_sided && pass != Pass::Opaque) draw.flags |= FrontOnly;
+            // FrontOnly is the shader's back-face discard; OpaqueFront is the
+            // pipeline cull. The city world pass never sets FrontOnly (see
+            // the culled=false repair in the resident loop below), so keep the
+            // flag aligned with single-sided-ness only for the old path.
+            if (city && !batch.surface.two_sided && pass != Pass::Opaque && pass != Pass::OpaqueFront) draw.flags |= FrontOnly;
             if (batch.surface.clamp_u) draw.flags |= ClampU;
             if (batch.surface.clamp_v) draw.flags |= ClampV;
             if (batch.surface.scrolls()) draw.scroll = openusm::render::scroll_offset(batch.surface.scroll,material_time);
@@ -50029,10 +50335,19 @@ struct App {
                         frame.draws.push_back(draw);
                     }
         }
-        // U09: city_lod::render 0x540380, its own scene before the world:
-        // near 0.1 / far 6000 (0x540478 / 0x540484; INFERENCE: the fog branch
-        // 0x95C718 is off), so it shows past the world's far plane. The
-        // world clears depth and draws over it (Vulkan draw_world).
+        // U09: city_lod::render 0x540380, draws before the world.
+        // [linux-port] Retail's split-depth scheme (LOD scene near 0.1/far
+        // 6000, then a depth clear, then the world) makes the two halves
+        // mutually invisible: every world fragment wins over every
+        // background fragment, so world geometry slices through background
+        // structures (bridge legs) and background sea hides nothing
+        // underwater. Both viewports therefore draw the background with
+        // the world projection (identical depth values), keeping retail's
+        // LOD near/far only for the strip frustum test below. The shared
+        // depth buffer is then directly comparable across passes and no
+        // clear separates them. The LOD scene's own far plane is still
+        // honoured by the strip distance gate (strip_limit) and the fog.
+
         //   * a strip draws when the camera is horizontally nearer to its
         //     corner centroid than 1700 m, or 3000 m above 50 m of height
         //     (0x921F08 / 0x921F0C / 0x921F10), and it is in the frustum;
@@ -50058,7 +50373,18 @@ struct App {
                 for (std::size_t column = 0; column < 4; ++column)
                     for (std::size_t i = 0; i < 4; ++i)
                         lod_camera[row*4+column] += view.m[row][i]*lod_projection.m[i][column];
-            background_camera = lod_camera;
+            // [linux-port] The background is drawn with the world camera
+            // (shared depth), not lod_camera; lod_camera only frustum-tests
+            // the strips, as retail did. See the U09 comment above.
+            // (`view`/`projection` are D3DMATRIX here; the stored camera
+            // is the flattened world view*projection matrix.)
+            for (std::size_t row = 0; row < 4; ++row)
+                for (std::size_t column = 0; column < 4; ++column) {
+                    double sum = 0;
+                    for (std::size_t i = 0; i < 4; ++i)
+                        sum += view.m[row][i]*projection.m[i][column];
+                    background_camera[row*4+column] = static_cast<float>(sum);
+                }
             const auto planes = frustum_planes(lod_camera);
             const bool whole_city = walk.zoom_map.active();
             const float boxes_to = draw_far().boxes;
@@ -50082,15 +50408,29 @@ struct App {
             // Past the districts it stands in the world, in front of the sea.
             // Nearer, where one is still missing, behind everything, as in retail.
             const float in_world = draw_far().detail*draw_far().detail;
-            // The far-entity scene of 0x54E320: the ring, opaque sections first.
-            for (const bool blended : {false,true})
-                for (const auto& batch : scene.batches)
-                    if (batch.reach.kind == openusm::world::draw_reach::Reach::Kind::Far && batch.translucent == blended) {
-                        auto draw = batch_draw(batch,blended ? Pass::Translucent : batch.surface.two_sided ? Pass::Opaque : Pass::OpaqueFront);
-                        draw.background = true;
-                        draw.camera_region = region;
-                        frame.draws.push_back(draw);
+            // The far-entity scene of 0x54E320: the ring. Its opaque ground
+            // planes (str_base, the docks) span the whole island at y~0, so in
+            // the background they must come AFTER the LOD boxes below: with
+            // GEQUAL depth the first opaque writer wins, and a ground plane
+            // drawn first occluded every far building behind it (the flat
+            // band at eye level). The translucent ring stays first (it does
+            // not write depth); the opaque ring goes last, filling only what
+            // the LOD left behind it.
+            for (std::size_t bi = 0; bi < scene.batches.size(); ++bi) {
+                const auto& batch = scene.batches[bi];
+                if (batch.reach.kind == openusm::world::draw_reach::Reach::Kind::Far && batch.translucent) {
+                    // [cull] Far ring was emitted unconditionally; skip
+                    // batches wholly outside this camera's frustum.
+                    if (!whole_city) {
+                        const auto fb = current_bounds(bi);
+                        if (fb && box_outside(*fb,planes)) continue;
                     }
+                    auto draw = batch_draw(batch,Pass::Translucent);
+                    draw.background = true;
+                    draw.camera_region = region;
+                    frame.draws.push_back(draw);
+                }
+            }
             // Adjacent index ranges with the same state merge into one draw
             // (load_city_lod orders them for this); retail draws each node.
             const auto first_lod_draw = frame.draws.size();
@@ -50116,11 +50456,27 @@ struct App {
                 draw.surface = openusm::render::Surface::Far;
                 draw.camera_region = region;
                 if (!info.strip) {
-                    if (const float gone = in_detail(walk.lod_mesh_home,k); gone > 0) {
-                        if (gone >= 1) continue;
-                        draw.flags |= openusm::render::distance_dither(1-gone,true);
-                        emit(draw);
-                        continue;
+                    // Scenery/resident coverage has begun for this mesh's
+                    // home: the covering copy draws it. The LOD copy must
+                    // not crossfade alongside it -- the two meshes differ,
+                    // so the complementary world-xz dither cannot cancel
+                    // (different fragments, different hashes), and the
+                    // fogged LOD copy showed through the covering copy's
+                    // alpha holes as a pale lagging silhouette.
+                    if (in_detail(walk.lod_mesh_home,k) > 0) continue;
+                    // Frustum: a LOD mesh must not be emitted behind the
+                    // camera (the dump measured 222-288 of ~280 outside).
+                    // Sphere test on the region's lod_camera planes; the
+                    // zoom map draws the whole city, so it is exempt.
+                    if (!whole_city && info.radius > 0) {
+                        bool outside = false;
+                        for (const auto& plane : planes) {
+                            const float len = std::sqrt(plane[0]*plane[0]+plane[1]*plane[1]+plane[2]*plane[2]);
+                            if (len <= 0) continue;
+                            const float d = (plane[0]*info.center[0]+plane[1]*info.center[1]+plane[2]*info.center[2]+plane[3]) / len;
+                            if (d < -info.radius - 0.75f) { outside = true; break; }
+                        }
+                        if (outside) continue;
                     }
                     const float dx = info.center[0]-eye[0], dy = info.center[1]-eye[1], dz = info.center[2]-eye[2];
                     if (replaced(walk.lod_mesh_home[k])) {
@@ -50128,7 +50484,9 @@ struct App {
                         if (batch.shader_name == "uslod" &&
                             openusm::world::city_gradients::lod_hidden(eye,info.center)) continue;
                     } else if (dx*dx+dy*dy+dz*dz < near_limit) ++lod_stand_ins;
-                    draw.background = !detailed || flat(info.center[0],info.center[2]) < in_world;
+                    // Always in the background: the WORLD copy is the resident
+                    // district scene, emitted (or not) by the resident pass.
+                    draw.background = true;
                     emit(draw);
                     continue;
                 }
@@ -50163,6 +50521,25 @@ struct App {
                 };
                 for (std::size_t b = 0; b < strip.boxes.size(); ++b) {
                     const auto& position = strip.boxes[b].position;
+                    // [cull] Whole-strip test passed, but individual boxes
+                    // behind/outside the frustum were still emitted. Box
+                    // footprint: position (base centre) +/- (width, height,
+                    // depth)/2 conservatively expanded; break the run so
+                    // the quad leaves the batch without flushing state.
+                    // Whole-city (zoom map) is exempt.
+                    if (!whole_city && info.per_box > 0) {
+                        const auto& box = strip.boxes[b];
+                        const float hw = std::max(1.0f, box.width*0.5f), hd = std::max(1.0f, box.depth*0.5f);
+                        const float hh = std::max(1.0f, box.height*0.5f);
+                        const Bounds bb{position[0]-hw, position[1]-1.0f, position[2]-hd,
+                                        position[0]+hw, position[1]+box.height+1.0f, position[2]+hd};
+                        (void)hh;
+                        if (box_outside(bb,planes)) {
+                            if (leaving < 1) flush(b);
+                            run = b+1;
+                            continue;
+                        }
+                    }
                     const float gone = *info.strip < walk.lod_box_home.size() ? in_detail(walk.lod_box_home[*info.strip],b) : 0.0f;
                     const bool back = !detailed || gone > 0 || flat(position[0],position[2]) < in_world;
                     if (gone != leaving || back != behind) {
@@ -50186,6 +50563,21 @@ struct App {
                 }
                 flush(strip.boxes.size());
             }
+            // Opaque far ring last (see the translucent ring above): behind
+            // every LOD box in this background, in front of the sea.
+            for (std::size_t bi = 0; bi < scene.batches.size(); ++bi) {
+                const auto& batch = scene.batches[bi];
+                if (batch.reach.kind == openusm::world::draw_reach::Reach::Kind::Far && !batch.translucent) {
+                    if (!whole_city) {
+                        const auto fb = current_bounds(bi);
+                        if (fb && box_outside(*fb,planes)) continue;
+                    }
+                    auto draw = batch_draw(batch,batch.surface.two_sided ? Pass::Opaque : Pass::OpaqueFront);
+                    draw.background = true;
+                    draw.camera_region = region;
+                    frame.draws.push_back(draw);
+                }
+            }
         };
         const auto indoors = [&](const S01CameraRegion& region) {
             const auto& p = region.camera.position;
@@ -50197,9 +50589,12 @@ struct App {
         for (std::size_t i = 0; i < regions.size() && i < frame.camera_regions.size(); ++i)
             if (indoors(regions[i])) frame.camera_regions[i].shows |= 0x80u;
         if (!insets.empty() && !frame.insets.empty() && indoors(insets.front())) frame.insets.front().view.shows |= 0x80u;
+        if (city && options.frustum_culling) update_batch_bounds();  // far ring needs bounds too
         if (city && city->lod_part && city->lod_first_batch + city->lod_batches.size() <= scene.batches.size()) {
             lod_stand_ins = 0;
-            if (regions.empty() && !city->interior_return) far_city(0,frame.background_camera);
+            // The main view needs its background even when comic regions exist
+            // too: the ocean/LOD ring is the world's backdrop, not a panel's.
+            if (!city->interior_return) far_city(0,frame.background_camera);
             for (std::size_t i = 0; i < regions.size() && i < frame.camera_regions.size(); ++i) {
                 if (!(regions[i].shows&0x20u) || indoors(regions[i])) continue;
                 set_s01_region_camera(regions[i]);
@@ -50236,13 +50631,43 @@ struct App {
                 draw.tint = {c6[0],c6[1],c6[2],c6[3]};
                 draw.texgen = {sky_ocean::kMaskX0,sky_ocean::kMaskZ0,1.0f/(sky_ocean::kMaskX1-sky_ocean::kMaskX0),
                                1.0f/(sky_ocean::kMaskZ1-sky_ocean::kMaskZ0)};
+                // The sea stands in the far-city scene, as the LOD does: the
+                // world pass clears the background depth under it, so drawn
+                // there it painted over every LOD building at the horizon.
+                draw.background = true;
+                draw.camera_region = 0;
                 frame.draws.push_back(draw);
+                for (std::size_t i = 0; i < regions.size(); ++i) {
+                    auto extra = draw;
+                    extra.camera_region = static_cast<std::uint32_t>(i+1);
+                    frame.draws.push_back(extra);
+                }
+                if (!insets.empty() && regions.empty()) {
+                    auto extra = draw;
+                    extra.camera_region = 1;
+                    frame.draws.push_back(extra);
+                }
             }
         }
         const bool cull = city && options.frustum_culling && regions.empty() && insets.empty();
+        // [cull] With comic regions/insets the resident pass drew
+        // everything (cull=false). A batch is visible if it is inside
+        // ANY camera that will draw it: main view always, plus each
+        // region/inset whose shows-mask includes the world (0x10).
+        // Union test per batch: outside every drawing camera -> skip.
+        std::vector<std::array<std::array<float,4>,5>> cull_planes_sets;
+        const bool cull_any = city && options.frustum_culling;
+        if (cull_any && !cull) {
+            update_batch_bounds();
+            cull_planes_sets.push_back(frustum_planes(frame.camera));
+            for (const auto& region : frame.camera_regions)
+                if (region.shows & 0x10u) cull_planes_sets.push_back(frustum_planes(region.camera));
+            for (const auto& inset : frame.insets)
+                if (inset.view.shows & 0x10u) cull_planes_sets.push_back(frustum_planes(inset.view.camera));
+            if (cull_planes_sets.size() <= 1) cull_planes_sets.clear();  // degenerates to main-only: use fast path below
+        }
         std::array<std::array<float,4>,5> planes{};
         if (cull) {
-            update_batch_bounds();
             planes = frustum_planes(frame.camera);
         }
         shadow_planes = planes;
@@ -50306,11 +50731,23 @@ struct App {
         // US_Decal3D: opaque nodes whose key is only their mode, past every mesh
         // (0x402FA0): all the marks, then all the holes, then the colours.
         std::array<std::vector<Draw>,3> dug;
-        const bool dig = options.decal_holes && vulkan_view && vulkan_view->stencil() && !drawn_level();
+        const bool dig = options.decal_holes && render_view && render_view->stencil() && !drawn_level();
         const auto model_distance = static_cast<double>(distance)*scene.scale;
         for (const auto& batch : scene.batches) {
             if (!batch.count || !visible(batch)) continue;
             if (city && batch.shader_name == "uscolorvol") continue;
+            // Far batches (draw_reach.h: sized() -> Kind::Far for a Far
+            // entity): far_city already emitted them once, as background
+            // (camera_region per panel, background_camera depth). Emitting
+            // them here as world draws put the island-wide ground planes
+            // (str_base / city_falloff / docks) into the world pass, where
+            // they painted over every background LOD building behind them --
+            // the flat band slicing the far skyline. When far_city did not
+            // run (no LOD part, an interior return, or no panel camera), a
+            // far batch would disappear instead; keep it as a world draw then.
+            if (city && batch.reach.kind == openusm::world::draw_reach::Reach::Kind::Far &&
+                (regions.empty() ? (!city->interior_return && city->lod_part.has_value()) : true))
+                continue;
             const float opacity = drawn_opacity(batch);
             if (opacity <= 0) continue;
             if (cull) {
@@ -50319,9 +50756,20 @@ struct App {
                     ++culled_batches;
                     continue;
                 }
+            } else if (!cull_planes_sets.empty()) {
+                const auto bounds = current_bounds(static_cast<std::size_t>(&batch-scene.batches.data()));
+                if (bounds) {
+                    bool outside_all = true;
+                    for (const auto& set : cull_planes_sets)
+                        if (!box_outside(*bounds,set)) { outside_all = false; break; }
+                    if (outside_all) { ++culled_batches; continue; }
+                }
             }
             // D3DCULL_CW of the material's render node (render/material_surface.h).
-            const bool culled = !batch.surface.two_sided && !batch.person;
+            // Two-sided in the world too: the same single-sided street/bridge
+            // material is drawn single-sided in the far pass, so from under a
+            // deck the road vanished and the traffic showed through.
+            const bool culled = false && !batch.surface.two_sided && !batch.person;
             auto draw = batch_draw(batch,Pass::Opaque);
             if (options.shaders && draw.diffuse && batch.person && batch.person->ready()) {
                 const auto& material = *batch.person;
@@ -50606,7 +51054,7 @@ struct App {
         const auto bench_assembled = bench_clock::now();
         cards_update();
         try {
-            if (!vulkan_view->render(width,height,frame,readback ? &capture : nullptr)) return false;
+            if (!render_view->render(width,height,frame,readback ? &capture : nullptr)) return false; // [linux-port]
         } catch (const std::exception& error) {
             if (!take_photo || std::string_view(error.what()) != "Vulkan surface format does not support capture") throw;
             photo.capture = false;
@@ -50630,7 +51078,7 @@ struct App {
                                   frame.draws.begin()+static_cast<std::ptrdiff_t>(last));
             }
             openusm::render::Capture control;
-            if (!vulkan_view->render(width,height,frame,&control) || capture.width != control.width ||
+            if (!render_view->render(width,height,frame,&control) || capture.width != control.width ||
                 capture.height != control.height) fail("Vulkan effect pixel control could not be captured");
             std::size_t changed = 0;
             for (std::size_t i = 0; i < capture.bgra.size(); i += 4) {
@@ -50677,7 +51125,7 @@ struct App {
         if (city) hide_loose_weapons();
         hide_empty_fighter_slots();
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) return render_vulkan(capture_file);
+        if (render_view) return render_vulkan(capture_file);
 #endif
         if (!ready()) return false;
         if (city) {
@@ -50970,7 +51418,7 @@ struct App {
             coverage_empty.clear();
             read_d3d_target([&](UINT w, UINT h, const D3DLOCKED_RECT& pixels) {
                 const auto share = [&](LONG left, LONG top, LONG right, LONG bottom) {
-                    left = std::max(0L,left), top = std::max(0L,top);
+                    left = std::max<LONG>(0L,left), top = std::max<LONG>(0L,top); // [linux-port] explicit template arg
                     right = std::min<LONG>(static_cast<LONG>(w),right), bottom = std::min<LONG>(static_cast<LONG>(h),bottom);
                     std::size_t empty = 0, total = 0;
                     for (LONG y = top; y < bottom; ++y) {
@@ -51796,7 +52244,7 @@ struct App {
         effect_textures.clear();
         effect_images.clear();
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_scene_dirty = true;
+        if (render_view) vulkan_scene_dirty = true;
 #endif
         effect_start_frame.reset();
         effect_label.clear();
@@ -51877,7 +52325,7 @@ struct App {
         effect_images = std::move(next_images);
         effect_frames = std::move(next_frames);
 #ifdef OPENUSM_HAS_VULKAN
-        if (vulkan_view) vulkan_scene_dirty = true;
+        if (render_view) vulkan_scene_dirty = true;
 #endif
         effect_started = GetTickCount64();
         effect_start_frame.reset();
@@ -52157,6 +52605,10 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case WM_KILLFOCUS:
         app->leave_game_window();
         return DefWindowProcW(window,message,wparam,lparam);
+    case WM_MOUSELEAVE:
+        // Pointer left while hidden: free+show it now, re-grab on click.
+        app->leave_play_cursor();
+        return DefWindowProcW(window,message,wparam,lparam);
     case WM_ACTIVATEAPP:
         if (!wparam) app->leave_game_window();
         if (app->options.hidden && std::getenv("OPENUSM_TEST_FOCUS")) {
@@ -52295,6 +52747,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         app->animation_tick = GetTickCount64();
         return 0;
     case WM_LBUTTONDOWN:
+        app->note_mouse_click();
         SetFocus(window);
         if (const auto at = app->drawn_point(GET_X_LPARAM(lparam),GET_Y_LPARAM(lparam)); app->front_mouse(at.x,at.y,true)) return 0;
         if (app->city && !app->options.orbit_camera) {
@@ -52323,7 +52776,10 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case WM_LBUTTONUP:
         app->remaster_let_go();
         app->dragging = false;
-        ReleaseCapture();
+        // Only release a capture this press actually took (orbit/zoom
+        // drags). Gameplay clicks never SetCapture, and releasing
+        // capture must not disturb the raw-input pointer grab.
+        if (GetCapture() == window) ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lparam) == window) return 0;  // taken again by the same press
@@ -52379,7 +52835,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         if (wparam == VK_F10 && !(lparam & (1L << 30)) && app->open_graphics_menu()) return 0;
         return DefWindowProcW(window,message,wparam,lparam);
     case WM_SYSKEYUP:
-        if (wparam == VK_F10 && app->city && app->options.vulkan) return 0;
+        if (wparam == VK_F10 && app->city && (app->options.vulkan || app->options.opengl)) return 0; // [linux-port]
         return DefWindowProcW(window,message,wparam,lparam);
     case WM_CHAR:
         if (app->front_char(wparam)) return 0;
@@ -52450,10 +52906,10 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             DestroyWindow(window);
             return 0;
         }
-        if (wparam == 'W' && !app->options.vulkan) app->wire = !app->wire;
+        if (wparam == 'W' && !app->options.vulkan && !app->options.opengl) app->wire = !app->wire; // [linux-port]
         if (wparam == 'B') app->box = !app->box;
         if (wparam == 'T') app->textured = !app->textured;
-        if (wparam == 'S' && (app->options.vulkan || app->person_shaders.available()))
+        if (wparam == 'S' && (app->options.vulkan || app->options.opengl || app->person_shaders.available())) // [linux-port]
             app->options.shaders = !app->options.shaders;
         if (wparam == 'R') {
             app->yaw = 0.65f;
@@ -52562,7 +53018,7 @@ int run(HINSTANCE instance) {
             "     --game PC_PACK_ROOT --menu-test --hidden --frames 2 checks menus through pause and resume.\n"
             "     --play-probe --play-probe-benchmark --renderer vulkan --bench-1080 measures a 1080p mission route (default 720p, --hidden optional).\n"
             "     --hd-ui-art [--ui-art-dir DIRECTORY] enables local PNG artwork. --ui-art-catalog lists texture keys.\n"
-            "     --renderer d3d9|vulkan  --benchmark (with --hidden and --frames)\n"
+            "     --renderer d3d9|vulkan|opengl  --benchmark (with --hidden and --frames)\n"
             "     Vulkan graphics: F10 in city or --msaa 1|2|4|8 [--vsync].\n"
             "     --no-level-lighting disables authored city lights (L toggles in city).\n"
             "  or --demo; or no args for File > Import pack…\n"
@@ -52650,7 +53106,7 @@ int run(HINSTANCE instance) {
         if (!icon && !app.options.city_root.empty()) {
             const auto packs = std::filesystem::path(app.options.city_root).lexically_normal();
             const auto file = packs.parent_path().parent_path().parent_path()/L"GameIcon.ico";
-            icon = static_cast<HICON>(LoadImageW(nullptr,file.c_str(),IMAGE_ICON,size,size,LR_LOADFROMFILE));
+            icon = static_cast<HICON>(LoadImageW(nullptr,wide(file.u8string()).c_str(),IMAGE_ICON,size,size,LR_LOADFROMFILE)); // [linux-port] wide path
         }
         return icon;
     };
@@ -52704,8 +53160,8 @@ int run(HINSTANCE instance) {
         if (options.record_performance) {
             usm_report::PerformanceCapture::Adapter adapter;
 #ifdef OPENUSM_HAS_VULKAN
-            if (app.vulkan_view) {
-                const auto info = app.vulkan_view->adapter_info();
+            if (!options.opengl && app.render_view) { // [linux-port] Vulkan-only adapter info
+                const auto info = static_cast<openusm::render::VulkanViewport*>(app.render_view.get())->adapter_info();
                 adapter = {info.vendor,info.device,info.driver,info.type,info.count,info.fallback};
             }
 #endif
