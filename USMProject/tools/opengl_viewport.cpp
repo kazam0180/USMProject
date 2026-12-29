@@ -669,13 +669,13 @@ void OpenGLViewport::State::apply_pass(Pass pass) {
     const bool hole = pass == Pass::DecalHole;
     if (pass == Pass::DecalMark || hole) { glDepthFunc(hole ? GL_ALWAYS : GL_GEQUAL); glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE); }
     else glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-    const bool additive = pass == Pass::Additive || pass == Pass::Subtractive;
+    const bool additive = pass == Pass::Additive || pass == Pass::AdditiveDecal || pass == Pass::Subtractive; // [linux-port] match make_pipeline
     const bool blend = additive || pass == Pass::Translucent || pass == Pass::Decal ||
         pass == Pass::SkyOverlay || pass == Pass::Overlay || pass == Pass::CharacterBlend;
     if (blend) {
         glEnable(GL_BLEND);
         glBlendEquation(pass == Pass::Subtractive ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
-        glBlendFunc(GL_SRC_ALPHA,additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFuncSeparate(GL_SRC_ALPHA,additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA,GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     } else glDisable(GL_BLEND);
 }
 
@@ -731,9 +731,14 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
     const std::array<Vertex,6> fullscreen{{
         {-1,1,0,0xffffffffu,0,0},{1,1,0,0xffffffffu,1,0},{-1,-1,0,0xffffffffu,0,1},
         {1,1,0,0xffffffffu,1,0},{-1,-1,0,0xffffffffu,0,1},{1,-1,0,0xffffffffu,1,1}}};
+    // [linux-port] glBlitFramebuffer stores row 0 at the bottom, unlike
+    // Vulkan's copy: copied pictures (frozen/held/page) sample V-flipped.
+    const std::array<Vertex,6> fullscreen_flipped{{
+        {-1,1,0,0xffffffffu,0,1},{1,1,0,0xffffffffu,1,1},{-1,-1,0,0xffffffffu,0,0},
+        {1,1,0,0xffffffffu,1,1},{-1,-1,0,0xffffffffu,0,0},{1,-1,0,0xffffffffu,1,0}}};
     const auto world_offset = vertex_bytes+overlay_bytes+marker_bytes+effects_bytes;
     const auto freeze_bytes = (use_frozen || any_held || grade_page || wipe.mode || any_card) ? sizeof(fullscreen) : 0;
-    const auto buffer_bytes = std::max(sizeof(Vertex),world_offset+freeze_bytes);
+    const auto buffer_bytes = std::max(sizeof(Vertex),world_offset+freeze_bytes*2); // [linux-port] flipped quad after the normal one
     const bool copy_all_vertices = !frame.preserve_static_vertices || vbo_capacity < buffer_bytes ||
         resident_vertex_count != frame.vertex_count;
     ensure_vbo(buffer_bytes);
@@ -759,8 +764,11 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
     if (marker_bytes)
         glBufferSubData(GL_ARRAY_BUFFER,destination+static_cast<GLintptr>(overlay_bytes),
                         static_cast<GLsizeiptr>(marker_bytes),frame.marker.data());
-    if (freeze_bytes)
+    if (freeze_bytes) {
         glBufferSubData(GL_ARRAY_BUFFER,static_cast<GLintptr>(world_offset),sizeof(fullscreen),fullscreen.data());
+        glBufferSubData(GL_ARRAY_BUFFER,static_cast<GLintptr>(world_offset)+static_cast<GLintptr>(sizeof(fullscreen)),
+                        static_cast<GLsizeiptr>(sizeof(fullscreen_flipped)),fullscreen_flipped.data());
+    }
     update_frame_data(frame);
     const auto uploaded = Clock::now();
 
@@ -801,7 +809,7 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
     glUseProgram(program);
     const GLuint white = textures.front().id;
     float ink = frame.ink;
-    const auto draw = [&](const Draw& item, const Matrix& matrix, GLuint texture_override = 0) {
+    const auto draw = [&](const Draw& item, const Matrix& matrix, GLuint texture_override = 0, bool copied = false) {
         apply_pass(item.pass);
         const bool bias_pass = item.pass == Pass::Decal || item.pass == Pass::OpaqueDecal ||
             item.pass == Pass::OpaqueFrontDecal || item.pass == Pass::AdditiveDecal;
@@ -854,11 +862,16 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
         glUniform1f(loc.light_blue,material.light_blue);
         glBindVertexArray(scenery && scenery->vao ? scenery->vao : scene_vao);
         const GLenum topology = item.pass == Pass::Marker ? GL_LINES : GL_TRIANGLES;
-        if (item.indexed)
+        const GLint first_vertex = copied && !item.indexed && item.count == 6 && !item.scenery
+            ? static_cast<GLint>(world_offset/sizeof(Vertex)) + 6 : static_cast<GLint>(item.first);
+        if (item.indexed && !copied)
+            glDrawElements(topology,static_cast<GLsizei>(item.count),GL_UNSIGNED_INT,
+                           reinterpret_cast<const void*>(std::size_t{item.first}*sizeof(std::uint32_t)));
+        else if (item.indexed)
             glDrawElements(topology,static_cast<GLsizei>(item.count),GL_UNSIGNED_INT,
                            reinterpret_cast<const void*>(std::size_t{item.first}*sizeof(std::uint32_t)));
         else
-            glDrawArrays(topology,static_cast<GLint>(item.first),static_cast<GLsizei>(item.count));
+            glDrawArrays(topology,first_vertex,static_cast<GLsizei>(item.count));
     };
     const VRect full{0,0,static_cast<GLsizei>(extent_w),static_cast<GLsizei>(extent_h)};
     const auto draw_background = [&](std::size_t region, const Matrix& view) {
@@ -969,10 +982,10 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
                     back.pass = Pass::Overlay;
                     back.flags = Textured | OpaqueAlpha;
                     back.indexed = false;
-                    draw(back,identity,page_copy.id);
+                    draw(back,identity,page_copy.id,true);
                 }
                 set_scissor(clip);
-                draw(piece.draw,identity,piece.grade ? page_copy.id : 0);
+                draw(piece.draw,identity,piece.grade ? page_copy.id : 0,true);
                 full_scissor();
             }
         };
@@ -1021,7 +1034,7 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
                 saved.flags = Textured | ((region.shows & 0x60u) == 0x60u ? OpaqueAlpha : 0u);
                 saved.indexed = false;
                 set_scissor(clip);
-                draw(saved,place,kept->image.id);
+                draw(saved,place,kept->image.id,true);
                 full_scissor();
                 continue;
             }
@@ -1057,7 +1070,7 @@ bool OpenGLViewport::State::render(const Frame& frame, Capture* capture) {
         backdrop.pass = Pass::Overlay;
         backdrop.flags = Textured | OpaqueAlpha;
         backdrop.indexed = false;
-        draw(backdrop,identity,frozen_world.id);
+        draw(backdrop,identity,frozen_world.id,true);
     }
     if (frame.has_overlay && overlay.id && overlay_uploaded) {
         Draw hud{static_cast<std::uint32_t>(frame.vertex_count+frame.effects.size()),6};
