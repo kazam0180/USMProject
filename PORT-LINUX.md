@@ -87,3 +87,43 @@ identical) at both sites. If your GCC still ICEs elsewhere, build with
 Clang (`-DCMAKE_CXX_COMPILER=clang++`) or an older GCC as a fallback and
 send the ICE line.
 
+## OpenGL backend (`--renderer opengl`, 2026-12-29)
+
+`USMProject/tools/opengl_viewport.{h,cpp}` is a second `render::Viewport`
+implementation (shared interface in `USMProject/tools/viewport.h`; the Vulkan
+viewport derives from it too) rendering the same `Frame` through Mesa
+`r600g`. Shaders are GLSL 430 twins of `viewport.{vert,frag}` in
+`tools/shaders/gl/` (embedded at build time by `port/linux/gen_gl_header.cmake`):
+descriptor sets become texture units, `FrameData` stays a UBO, per-draw
+`Material` is plain uniforms, and the vertex shader's Vulkan Y-flip is dropped
+(GL NDC is y-up; the shadow-map sample V is flipped to match).
+
+Usage:
+
+```sh
+./build/linux-game/usmproject-game --game <packs-pc> --renderer opengl [--picture 0]
+```
+
+The SDL window must be created with `SDL_WINDOW_OPENGL` instead of
+`SDL_WINDOW_VULKAN` (SDL refuses both); `arguments()` sets
+`OPENUSM_RENDERER=opengl` in the shim environment before window creation and
+`winshim.cpp` picks the flag from it.
+
+Not ported (same limits as Terakan/Vulkan 1.1): the Remaster enhanced picture
+is unavailable (`enhanced_available()==false`, `Frame::enhanced` ignored) and
+stencil passes are off (`stencil()==false`): building shadow volumes and
+DecalMark/DecalHole effects are skipped, actor outlines draw directly.
+Scenery (distant districts), comic regions/insets/pages, frozen pause
+backdrop, cards/stamps/wipe and `--capture` readback are implemented.
+
+Measured on Q8400 + HD 7450 (Caicos, 625MHz), 1280x720, `--picture 0`,
+240-frame `--frontend-benchmark --hidden` gameplay section:
+
+| backend | p50 frame | FPS | assemble | submit |
+|---|---|---|---|---|
+| Vulkan/Terakan | 79.5 ms | 12.6 | 71.9 ms (incl. ~57 ms fence wait) | 4.8 ms |
+| OpenGL/r600g | 47.7 ms | 20.9 | 8.8 ms | 35.8 ms (GPU execution) |
+
+Also fixed in passing: `winshim.cpp` `GetFinalPathNameByHandleW` returned the
+exe path for every handle, which made `--capture` always fail with "Capture
+inside a repository is forbidden" on Linux; it now resolves `/proc/self/fd`.

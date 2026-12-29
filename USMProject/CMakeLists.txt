@@ -742,9 +742,22 @@ if(OPENUSM_BUILD_TOOLS)
         list(APPEND linux_shader_headers "${linux_enh_hdr}")
       endforeach()
     endif()
+    # [linux-port] OpenGL shaders are plain GLSL text (tools/shaders/gl/),
+    # embedded as string literals; no glslang needed for this backend.
+    foreach(gl_stage vert frag)
+      set(gl_shader_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/shaders/gl/viewport_gl.${gl_stage}")
+      set(gl_shader_hdr "${CMAKE_CURRENT_BINARY_DIR}/viewport_gl_${gl_stage}.h")
+      add_custom_command(OUTPUT "${gl_shader_hdr}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${gl_shader_src}" "-DOUTPUT=${gl_shader_hdr}"
+                "-DVAR=viewport_gl_${gl_stage}_src"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/gen_gl_header.cmake"
+        DEPENDS "${gl_shader_src}" VERBATIM)
+      list(APPEND linux_shader_headers "${gl_shader_hdr}")
+    endforeach()
+    find_package(OpenGL REQUIRED) # [linux-port] OpenGL backend (r600g)
     add_executable(asset_viewer_linux
       tools/asset_viewer_win32.cpp tools/mods_runtime.cpp tools/collector_session.cpp
-      tools/collector_video.cpp tools/ui_language.cpp tools/player_music.cpp tools/vulkan_viewport.cpp
+      tools/collector_video.cpp tools/ui_language.cpp tools/player_music.cpp tools/vulkan_viewport.cpp tools/opengl_viewport.cpp
       ../port/linux/winshim.cpp ../port/linux/main_linux.cpp ../port/linux/game_audio_linux.cpp
       ../port/linux/png_codec.cpp ../port/linux/gdi_stub.cpp ../port/linux/gdi_raster.cpp
       ../port/linux/controller_linux.cpp ../port/linux/movie_linux.cpp)
@@ -754,7 +767,7 @@ if(OPENUSM_BUILD_TOOLS)
     target_sources(asset_viewer_linux PRIVATE ${linux_shader_headers})
     set_target_properties(asset_viewer_linux PROPERTIES OUTPUT_NAME usmproject-game)
     target_compile_definitions(asset_viewer_linux PRIVATE
-      OPENUSM_LINUX_PORT OPENUSM_HAS_VULKAN USMPROJECT_VERSION="${PROJECT_VERSION}" OPENUSM_REMASTER=$<BOOL:${OPENUSM_REMASTER}>) # [linux-port] session_report.h # [linux-port] OpenGL backend
+      OPENUSM_LINUX_PORT OPENUSM_HAS_VULKAN OPENUSM_HAS_OPENGL USMPROJECT_VERSION="${PROJECT_VERSION}" OPENUSM_REMASTER=$<BOOL:${OPENUSM_REMASTER}>) # [linux-port] session_report.h # [linux-port] OpenGL backend
     target_include_directories(asset_viewer_linux PRIVATE
       ${OPENUSM_FFMPEG_INCLUDE}
       "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/mingw-include"
@@ -764,7 +777,7 @@ if(OPENUSM_BUILD_TOOLS)
     target_compile_options(asset_viewer_linux PRIVATE
       -include "${CMAKE_CURRENT_SOURCE_DIR}/../port/linux/shim_prefix.h")
     target_link_libraries(asset_viewer_linux PRIVATE USMProject_core usmp_volk_linux
-      PkgConfig::SDL2 PkgConfig::CAIRO ${OPENUSM_FFMPEG_LIBS} ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS}) # [linux-port] Cairo+FFmpeg+OpenGL backends
+      PkgConfig::SDL2 PkgConfig::CAIRO ${OPENUSM_FFMPEG_LIBS} ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS} OpenGL::GL) # [linux-port] Cairo+FFmpeg+OpenGL backends
   endif()
 endif()
 
