@@ -1,6 +1,12 @@
 #version 430 core
 // [linux-port] OpenGL twin of viewport.frag: same math, plain uniforms/UBO instead of
 // descriptor sets and push constants; comic.glsl inlined below.
+// [perf] Compiled once per OPENUSM_VARIANT (injected by opengl_viewport.cpp
+// after the #version line): 0 wipe, 1 shadow caster, 2 ocean, 3 character,
+// 4 building window composite, 5 panel/flat/grade, 6 plain. Sections for
+// other variants are compiled out, so no draw pays for branches (or texture
+// fetches) its flags can never take. The viewport always defines it; the
+// fallback below (6) is only for standalone syntax checks.
 // NATIVE: how the characters are drawn, shared by the original picture
 // (viewport.vert / viewport.frag) and the remastered one (enhanced/).
 // An ink line of one pen, two tones, and a rim in the light of the place.
@@ -120,6 +126,12 @@ uniform uint u_flags;
 uniform float u_extrusion;
 uniform float u_light_green;
 uniform float u_light_blue;
+// [perf] Half-texel sizes of the three bound maps (0.5 / level-0 size),
+// updated per draw by the viewport when a binding changes. Replaces
+// per-fragment textureSize() calls.
+uniform vec2 u_halftex_diffuse;
+uniform vec2 u_halftex_windows;
+uniform vec2 u_halftex_mask;
 
 // Entity shadows, PS 0x8B0398 / 0x8B03E0: rgb * (1 - map1.a) * (1 - map2.a).
 float projected_light() {
@@ -170,27 +182,44 @@ float wipe_shadow(vec2 at, float amount, float mode, float aspect) {
     return max(1.0 - smoothstep(radius - soft, radius + soft, gap), near * near * near * 0.35);
 }
 
+#ifndef OPENUSM_VARIANT
+#define OPENUSM_VARIANT 6
+#endif
 void main() {
+#if OPENUSM_VARIANT == 0
     if ((u_flags & 10485760u) == 10485760u) {  // kWipe
         pixel = vec4(0.0, 0.0, 0.0, wipe_shadow(texcoord, u_tint.x, u_tint.y, u_tint.w));
         return;
     }
+#endif
     // A distant district on its way in or out (frame.h, bits 24..31).
+    // Hashed on world xz (fine cells), not screen pixels: a screen-space
+    // hash swims against the surface as the camera moves, leaving a pale
+    // hole-fringe trailing every edge (the sky seen through the holes).
+    // Anchored to the surface, the holes travel with the model. The
+    // complementary pair (rest bit) still cancels: same world hash, same
+    // threshold, inverted.
     if ((u_flags & 8u) == 0u && (u_flags >> 24) != 0u &&
-        (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) < float((u_flags >> 24) & 127u) / 127.0)
+        (fract(52.9829189 * fract(dot(world.xz * 3.7, vec2(0.06711056, 0.00583715)))) < float((u_flags >> 24) & 127u) / 127.0)
             != (u_flags >> 31 != 0u)) discard;
     // Shadow map pass: the caster's silhouette holds its strength.
+#if OPENUSM_VARIANT == 1
     if ((u_flags & 8192u) != 0u) {
         pixel = vec4(u_tint.a);
         return;
     }
+#endif
+#if OPENUSM_VARIANT == 2
     if ((u_flags & 2048u) != 0u) {
         // USOcean2 PS 0x8ADF60 (ps.1.1): t0 frames (wrap), t1 specular map
         // and t2 mask (both clamp, 0x76DC30 at 0x40D2C6..0x40D30C);
         // v0 = oD0, v1 = oD1 = c6 (pushed as the tint).
         vec4 t0 = texture(diffuse, texcoord);
-        vec2 half1 = 0.5 / vec2(textureSize(windows, 0));
-        vec2 half2 = 0.5 / vec2(textureSize(mask, 0));
+        // [perf] textureSize() is cheap on real hardware but llvmpipe lowers
+        // it to a sampler-metadata lookup per fragment. These clamps only
+        // need the level-0 sizes, passed once per draw (opengl_viewport.cpp).
+        vec2 half1 = u_halftex_windows;
+        vec2 half2 = u_halftex_mask;
         vec4 t1 = texture(windows, clamp(sphere_uv, half1, 1.0 - half1));
         vec4 t2 = texture(mask, clamp(mask_uv, half2, 1.0 - half2));
         vec3 rgb = clamp(t0.rgb * color.rgb + t0.a * u_tint.rgb * t1.rgb, 0.0, 1.0);
@@ -200,29 +229,35 @@ void main() {
         pixel = fogged(vec4(rgb, clamp(alpha, 0.0, 1.0)));
         return;
     }
+#endif
     if ((u_flags & 1048576u) != 0u && !gl_FrontFacing) discard;
     vec2 at0 = texcoord;
     if ((u_flags & 786432u) != 0u) {  // D3DTADDRESS_CLAMP per axis
-        vec2 edge = 0.5 / vec2(textureSize(diffuse, 0));
+        vec2 edge = u_halftex_diffuse;
         if ((u_flags & 262144u) != 0u) at0.x = clamp(at0.x, edge.x, 1.0 - edge.x);
         if ((u_flags & 524288u) != 0u) at0.y = clamp(at0.y, edge.y, 1.0 - edge.y);
     }
     vec4 base = (u_flags & 1u) != 0u ? texture(diffuse, at0) : color;
+#if OPENUSM_VARIANT == 5
     if ((u_flags & 8388608u) != 0u) {
         // "Panel" technique 4: texreg2gb of dot(rgb, c0), c0 at 0x402971.
         float grey = dot(base.rgb, vec3(0.299, 0.587, 0.114));
-        vec2 edge = 0.5 / vec2(textureSize(windows, 0));
+        vec2 edge = u_halftex_windows;
         pixel = vec4(texture(windows, clamp(vec2(grey), edge, 1.0 - edge)).rgb, 1.0);
         return;
     }
+#endif
     // ALPHAFUNC GREATER: reference 0 for characters, 0x80 for the world (0x418D64).
     if ((u_flags & 128u) != 0u && !(base.a > ((u_flags & 8u) != 0u ? 0.0 : 128.0 / 255.0))) discard;
+#if OPENUSM_VARIANT == 5
     if ((u_flags & 2097152u) != 0u) {
         pixel = fogged(vec4(u_tint.rgb, 1.0));
         return;
     }
+#endif
+#if OPENUSM_VARIANT == 3
     if ((u_flags & 8u) != 0u) {
-        vec2 half_texel = 0.5 / vec2(textureSize(windows, 0));
+        vec2 half_texel = u_halftex_windows;
         vec4 sphere = texture(windows, clamp(sphere_uv, half_texel, 1.0 - half_texel));
         float ink = (u_flags & 16u) != 0u ? sphere.a : 1.0;
         vec3 highlight = (u_flags & 32u) != 0u ? sphere.rgb : vec3(0.0);
@@ -246,6 +281,8 @@ void main() {
         pixel.a *= 1.0 - float(u_flags >> 24) / 255.0;  // render/frame.h character_fade
         return;
     }
+#endif
+#if OPENUSM_VARIANT == 4
     if ((u_flags & 32768u) != 0u) {
         // PS 0x8ACE1C and 0x8ACB40: the window map takes only its own light.
         vec3 wall = base.rgb * color.r * u_tint.rgb * building_light(world.y * 0.02, 0);
@@ -256,6 +293,8 @@ void main() {
         pixel = fogged(vec4(wall, u_tint.a));
         return;
     }
+#endif
+#if OPENUSM_VARIANT == 5 || OPENUSM_VARIANT == 6
     if ((u_flags & 2u) != 0u) base.rgb *= color.rgb;
     if ((u_flags & 4u) != 0u) {
         vec4 glass = texture(windows, texcoord * 0.2);
@@ -266,4 +305,5 @@ void main() {
     if ((u_flags & 4096u) != 0u) pixel.rgb *= projected_light();
     pixel = fogged(pixel);
     if ((u_flags & 1024u) != 0u) pixel.a = u_tint.a;
+#endif
 }

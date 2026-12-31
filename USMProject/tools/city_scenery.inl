@@ -17,6 +17,7 @@ struct CityScenery {
     std::shared_ptr<openusm::render::Scenery> mesh;
     std::vector<Batch> batches;            // their texture numbers count in the district's own pictures
     std::vector<std::size_t> batch_tier;
+    std::vector<Bounds> batch_bounds;      // per batch, for frustum culling in draw_scenery
     std::vector<Tier> tiers;
     Bounds bounds = empty_bounds();
     std::map<std::uint32_t,bool> pieces;   // what scripts can show or hide here, as it was drawn
@@ -105,7 +106,8 @@ struct CitySceneryJob {
     // The limits are rounded up to a few: each one splits every material.
     static constexpr std::array<float,5> kTiers{30,60,100,200,100000};
     void join(const Scene& scene) {
-        struct Group { Batch state; std::size_t tier = 0; bool solid = false; std::vector<std::uint32_t> indices; };
+        struct Group { Batch state; std::size_t tier = 0; bool solid = false; std::vector<std::uint32_t> indices;
+                       Bounds bounds = empty_bounds(); };
         std::map<std::string,std::size_t> known;
         std::vector<Group> groups;
         for (const auto& batch : scene.batches) {
@@ -122,7 +124,30 @@ struct CitySceneryJob {
             if (!drawn || limit < nearest_limit) continue;
             const auto tier = static_cast<std::size_t>(std::find_if(kTiers.begin(),kTiers.end()-1,
                 [&](float one) { return limit <= one; })-kTiers.begin());
-            const auto [at,fresh] = known.emplace(scenery_material(batch,tier),groups.size());
+            // [perf] Round 14/15: split merged groups by 128 m spatial
+            // cell so draw_scenery can frustum cull per batch.
+            // Material-only groups spanned the whole district: at
+            // draw_far 2 that submitted up to 6665 draws a frame
+            // (measured). The cell comes from the batch's real vertex
+            // bounds: batch.reach.centre is the mesh-local sphere
+            // centre (near the origin for every batch), which put
+            // everything in cell (0,0) and split nothing (round 14
+            // measured identical batch counts, e.g. IJ draws=228).
+            Bounds here = empty_bounds();
+            for (std::size_t vi = batch.first; vi < batch.first+batch.count; ++vi)
+                grow(here,scene.vertices[scene.indices[vi]]);
+            // OPENUSM_SCENERY_CELL=0 disables the split (A/B; round 15).
+            static const float cell_size = [] {
+                const char* e = std::getenv("OPENUSM_SCENERY_CELL");
+                if (e && e[0] == '0') return 0.0f;
+                return 128.0f;
+            }();
+            const auto cell_key = cell_size > 0
+                ? scenery_material(batch,tier) +
+                    std::to_string(static_cast<int>(std::floor((here[0]+here[3])*0.5f/cell_size))) + "," +
+                    std::to_string(static_cast<int>(std::floor((here[2]+here[5])*0.5f/cell_size)))
+                : scenery_material(batch,tier);
+            const auto [at,fresh] = known.emplace(cell_key,groups.size());
             if (fresh) {
                 groups.push_back({batch,tier,false,{}});
                 auto& state = groups.back().state;
@@ -203,9 +228,11 @@ struct CitySceneryJob {
                     vertices.push_back(scene.vertices[from]);
                 }
                 grow(tier.bounds,vertices[to]);
+                grow(group.bounds,vertices[to]);
                 indices.push_back(to);
             }
             if (group.solid) solid = indices.size();
+            result.batch_bounds.push_back(group.bounds);
             result.batches.push_back(std::move(state));
             result.batch_tier.push_back(*tier_at[group.tier]);
         }

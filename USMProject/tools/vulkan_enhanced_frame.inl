@@ -819,10 +819,8 @@
         }
         if (far_city) {
             if (!view.region) store_far_color(view); // sample before incoming geometry
-            VkClearAttachment clear{};
-            clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-            const VkClearRect rect{view.area,0,1};
-            vkCmdClearAttachments(s.command,1,&clear,1,&rect);
+            // [linux-port] No depth clear: background and world share the
+            // world projection and depth buffer, as in the plain paths.
         }
         plain_matrix = false;
         for (std::size_t i = 0; i < f.draws.size(); ++i) {

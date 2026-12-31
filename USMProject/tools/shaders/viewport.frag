@@ -91,8 +91,14 @@ void main() {
         return;
     }
     // A distant district on its way in or out (frame.h, bits 24..31).
+    // Hashed on world xz (fine cells), not screen pixels: a screen-space
+    // hash swims against the surface as the camera moves, leaving a pale
+    // hole-fringe trailing every edge (the sky seen through the holes).
+    // Anchored to the surface, the holes travel with the model. The
+    // complementary pair (rest bit) still cancels: same world hash, same
+    // threshold, inverted.
     if ((material.flags & 8u) == 0u && (material.flags >> 24) != 0u &&
-        (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) < float((material.flags >> 24) & 127u) / 127.0)
+        (fract(52.9829189 * fract(dot(world.xz * 3.7, vec2(0.06711056, 0.00583715)))) < float((material.flags >> 24) & 127u) / 127.0)
             != (material.flags >> 31 != 0u)) discard;
     // Shadow map pass: the caster's silhouette holds its strength.
     if ((material.flags & 8192u) != 0u) {

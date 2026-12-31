@@ -31,6 +31,7 @@
     Vec scenery_eye{};
     std::size_t scenery_total = 0, scenery_drawn = 0, scenery_loads = 0;
     bool scenery_reported = false;
+    bool scenery_level0_reported = false; // [diag] one SCENERY_DISABLED line per level-0 stretch
     bool scenery_busy = false;  // the picture is still changing
 
     std::size_t configured_draw_far_level(unsigned fallback = openusm::world::draw_reach::kDrawFarDefault) const {
@@ -56,6 +57,7 @@
         scenery_near.clear();
         scenery_home.clear();
         scenery_total = 0;
+        scenery_level0_reported = false;
     }
 
     // Rows T and U are not city: the ship (UF, with a light volume seen through
@@ -98,7 +100,18 @@
         const float elapsed = std::min(0.1f,std::chrono::duration<float>(now-std::exchange(scenery_time,now)).count());
         const auto& far_level = draw_far();
         scenery_busy = false;
-        if (!scenery_of.level || !walk.sector_assets) return;
+        // [diag] Level 0 ("ORIGINAL", 167 m detail, 0 MB) never queues
+        // scenery shells: say so once per stretch instead of silently
+        // showing LOD boxes for every distant district.
+        if (!scenery_of.level) {
+            if (!scenery_level0_reported) {
+                scenery_level0_reported = true;
+                std::printf("SCENERY_DISABLED level=0 detail_m=%.0f megabytes=0\n",static_cast<double>(far_level.detail));
+            }
+            return;
+        }
+        scenery_level0_reported = false;
+        if (!walk.sector_assets) return;
 
         const auto pieces_changed = [&](const CityScenery& data) {
             return std::any_of(data.pieces.begin(),data.pieces.end(),[&](const auto& piece) {
@@ -131,6 +144,13 @@
                 // transfer, then promote the finished replacement atomically.
                 render_view->upload_scenery(job->result.mesh,background);
                 scenery_job = std::move(job);
+            } else if (!wanted) {
+                std::printf("SCENERY_LOAD_SKIP name=%s away=%.0f detail=%.0f resident=%d variant_ok=%d cancelled=%d\n",
+                            walk.districts[at].name.c_str(),static_cast<double>(away(at)),
+                            static_cast<double>(far_level.detail),
+                            walk.sectors.count(at)?1:0,
+                            walk.district_variant(at)==job->variant?1:0,
+                            job->cancelled.load(std::memory_order_relaxed)?1:0);
             } else if (wanted) {
                 auto& block = scenery[at];
                 const auto opacity = block.shown();
@@ -139,6 +159,10 @@
                 block.nearest_limit = job->nearest_limit;
                 for (auto& tier : block.data.tiers) tier.opacity = opacity;
                 ++scenery_loads;
+                std::printf("SCENERY_LOAD_DONE name=%s variant=%d draws=%zu triangles=%zu bytes=%zu disk_ms=%.1f decode_ms=%.1f join_ms=%.1f textures_mb=%.1f\n",
+                            walk.districts[at].name.c_str(),job->variant,block.data.batches.size(),block.data.triangles,
+                            block.data.mesh ? render_view->scenery_bytes(*block.data.mesh) : 0,job->disk_ms,
+                            job->decode_ms,job->join_ms,static_cast<double>(render_view->scenery_picture_bytes())/1048576);
                 if (options.hidden)
                     std::printf("SCENERY name=%s draws=%zu triangles=%zu bytes=%zu disk_ms=%.1f decode_ms=%.1f join_ms=%.1f textures_mb=%.1f\n",
                                 walk.districts[at].name.c_str(),block.data.batches.size(),block.data.triangles,
@@ -256,6 +280,9 @@
         scenery_job = std::make_unique<CitySceneryJob>();
         auto& job = *scenery_job;
         job.district = *next;
+        std::printf("SCENERY_LOAD_BEGIN name=%s away=%.0f detail=%.0f\n",
+                    walk.districts[*next].name.c_str(),static_cast<double>(best),
+                    static_cast<double>(far_level.detail));
         job.assets = walk.sector_assets;
         job.variant = walk.district_variant(*next);
         job.path = walk.district_pack(*next,job.variant);
@@ -267,10 +294,22 @@
         job.moved = walk.map_moved;
         job.viewport = render_view.get();
         scenery_busy = true;
+        // [diag] The Linux shim threadpool is a no-op stub
+        // (CreateThreadpoolWork returns nullptr), so a background job
+        // could never run here: the old reset-and-retry re-chose the
+        // same district every frame (554 begins, 0 completions,
+        // measured round 13) and distant shells never loaded on Linux
+        // at any draw-far level. Fall back to the synchronous run the
+        // city streamer already uses (start_city_streaming), reached
+        // only on a frame where the near streamer is idle, and let
+        // the pickup above promote it on a later frame.
         job.work = background ? CreateThreadpoolWork(&CitySceneryJob::callback,&job,nullptr) : nullptr;
         if (job.work) SubmitThreadpoolWork(job.work);
-        else if (!background) job.run();
-        else scenery_job.reset();  // keep the LOD and retry on the next frame
+        else {
+            std::printf("SCENERY_LOAD_SYNC name=%s away=%.0f\n",
+                        job.name.c_str(),static_cast<double>(best));
+            job.run();
+        }
     }
 
     // Puts the blocks of this frame in its lists. `make(batch,pass,slot)` is
@@ -315,6 +354,10 @@
             for (std::size_t i = 0; i < block.draws.size(); ++i) {
                 const auto& batch = data.batches[i];
                 if (outside[data.batch_tier[i]]) continue;
+                // [perf] Round 14: per-batch frustum cull (spatial cells
+                // from join()). Block/tier tests alone submitted every
+                // batch of every shown district every frame.
+                if (planes && i < data.batch_bounds.size() && box_outside(data.batch_bounds[i],*planes)) continue;
                 auto draw = block.draws[i];
                 if (batch.additive && !draw.diffuse) continue;
                 const float opacity = data.tiers[data.batch_tier[i]].opacity;
