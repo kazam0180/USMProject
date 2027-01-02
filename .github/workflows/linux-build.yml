@@ -1,0 +1,33 @@
+# [linux-port] Builds the native Linux game and runs its tests. No game data.
+# Arch image: current toolchain/SDL2 (Ubuntu 22.04's SDL 2.0.20 lacks
+# SDL_GetWindowSizeInPixels).
+name: linux-build
+on:
+  push:
+    branches: [main, linux-port-opengl, 'ci/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed cmake ninja gcc glslang sdl2 cairo zlib libgl mesa
+      - name: Configure
+        run: |
+          cmake -S USMProject -B build/linux-game -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENUSM_BUILD_TOOLS=ON -DOPENUSM_BUILD_TESTS=ON -DOPENUSM_LINUX_GAME=ON
+      - name: Build game and tests
+        run: cmake --build build/linux-game -j"$(nproc)"
+      - name: Unit tests
+        run: ./build/linux-game/USMProject_tests
+      - name: Smoke tests (display-free)
+        run: |
+          timeout 30 ./build/linux-game/usmproject-game --help >/dev/null
+          timeout 30 ./build/linux-game/usmproject-game --list-gpus || true

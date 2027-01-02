@@ -1,0 +1,74 @@
+# [linux-port] Tarball for the same version tags as the Windows release.
+# Attached unsigned: upstream's signed manifests cover the Windows ZIPs only,
+# and scripts/release.py verify expects exactly those seven digests.
+name: Linux release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-release-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed cmake ninja gcc glslang sdl2 cairo zlib libgl mesa
+      - name: Configure and build
+        run: |
+          cmake -S USMProject -B build/linux-game -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENUSM_BUILD_TOOLS=ON -DOPENUSM_BUILD_TESTS=ON -DOPENUSM_LINUX_GAME=ON
+          cmake --build build/linux-game -j"$(nproc)" --target usmproject-game USMProject_tests
+      - name: Unit tests
+        run: ./build/linux-game/USMProject_tests
+      - name: Stage the portable folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/usmproject-linux"
+          cp build/linux-game/usmproject-game "$RUNNER_TEMP/usmproject-linux/"
+          cp build/linux-game/USMProject_tests "$RUNNER_TEMP/usmproject-linux/" || true
+          cp LICENSE THIRD_PARTY_NOTICES.md PORT-LINUX.md "$RUNNER_TEMP/usmproject-linux/"
+          mkdir -p "$RUNNER_TEMP/usmproject-linux/licenses"
+          cp build/linux-game/licenses/* "$RUNNER_TEMP/usmproject-linux/licenses/" 2>/dev/null || true
+          printf '%s\n' 'Run ./usmproject-game --game <packs-pc> [--renderer vulkan|opengl].' \
+            'Needs libsdl2, libcairo2, libgl1 (system packages); the bundled FFmpeg is static.' \
+            > "$RUNNER_TEMP/usmproject-linux/README-Linux.txt"
+          tar -cJf "$RUNNER_TEMP/USMProject-Linux.tar.xz" -C "$RUNNER_TEMP" usmproject-linux
+          sha256sum "$RUNNER_TEMP/USMProject-Linux.tar.xz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bundle-linux
+          path: ${{ runner.temp }}/USMProject-Linux.tar.xz
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bundle-linux
+          path: ${{ runner.temp }}/assets
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release upload "$tag" "$RUNNER_TEMP/assets/USMProject-Linux.tar.xz" --clobber
