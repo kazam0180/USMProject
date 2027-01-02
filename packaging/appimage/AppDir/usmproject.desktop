@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.4
+Type=Application
+Name=USMProject
+GenericName=Ultimate Spider-Man PC Port
+Comment=Ultimate Spider-Man (2005) native Linux port (Vulkan/OpenGL)
+Exec=usmproject-game %U
+Icon=usmproject
+Terminal=false
+Categories=Game;ActionGame;
+Keywords=spider-man;ultimate spider-man;usm;action;superhero;
+StartupWMClass=usmproject-game
+PrefersNonDefaultGPU=true

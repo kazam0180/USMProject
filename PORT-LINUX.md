@@ -127,3 +127,24 @@ Measured on Q8400 + HD 7450 (Caicos, 625MHz), 1280x720, `--picture 0`,
 Also fixed in passing: `winshim.cpp` `GetFinalPathNameByHandleW` returned the
 exe path for every handle, which made `--capture` always fail with "Capture
 inside a repository is forbidden" on Linux; it now resolves `/proc/self/fd`.
+
+## AppImage (AnyLinux)
+
+`packaging/appimage/` builds an AnyLinux AppImage with quick-sharun:
+both renderers are bundled (Vulkan loader + Mesa drivers, OpenGL dispatch +
+Mesa drivers) from debloated Mesa packages, so no host GPU drivers are
+needed. There is no path hook — the game still needs its data:
+
+```sh
+./USMProject-*.AppImage --game <packs-pc> [--renderer vulkan|opengl]
+```
+
+Releases attach it after the verified Windows publish (see
+`.github/workflows/release.yml`); upstream's `scripts/release.py` asset set
+is unchanged. To build one locally in the Arch container used by CI:
+
+```sh
+podman run --rm -it -v "$PWD:/src" -w /src ghcr.io/pkgforge-dev/archlinux:latest
+# inside: install the AnyLinux tools (pkgforge-dev/anylinux-setup-action),
+# then ./packaging/appimage/get-dependencies.sh && ./packaging/appimage/make-appimage.sh
+```
